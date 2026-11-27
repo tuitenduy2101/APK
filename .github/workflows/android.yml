@@ -718,13 +718,20 @@ jobs:
               /** Chờ vào trang "Đơn mua". Nếu chưa/đã hết đăng nhập thì chờ bạn đăng nhập hoặc bấm Bỏ qua. false = bỏ qua */
               suspend fun waitForList(w: WebView, label: String): Boolean {
                   var redirected = false
+                  var stable = 0
                   skip[0] = false; needLogin = false
                   while (true) {
                       delay(1000); awaitForeground()
                       if (skip[0]) { needLogin = false; return false }
                       val u = w.url.orEmpty()
                       val path = Uri.parse(u).path.orEmpty()
-                      if (path.startsWith("/user/purchase") && !path.contains("/order/")) { needLogin = false; return true }
+                      val onList = path.startsWith("/user/purchase") && !path.contains("/order/")
+                      // w.url có thể là địa chỉ đang chờ tải (chưa bị chuyển sang trang đăng nhập),
+                      // nên chỉ tin khi đã có cookie đăng nhập + tải xong + giữ ổn định 3 giây
+                      if (onList && Shopee.loggedIn() && w.progress >= 100) {
+                          stable++
+                          if (stable >= 3) { needLogin = false; return true }
+                      } else stable = 0
                       val onLogin = "login" in u || "verify" in u || "authenticate" in u
                       if (!onLogin && !redirected && Shopee.loggedIn() && !path.startsWith("/user/purchase")) {
                           redirected = true; w.loadUrl(Shopee.LIST_URL)
@@ -749,6 +756,10 @@ jobs:
 
                   status = "[$label] Đang đọc danh sách đơn…"
                   delay(2500)
+                  if (!Uri.parse(w.url.orEmpty()).path.orEmpty().startsWith("/user/purchase")) {
+                      if (!waitForList(w, label)) { status = "[$label] Đã bỏ qua"; return 0 }
+                      delay(2500)
+                  }
                   repeat(3) { awaitForeground(); w.evaluateJavascript("window.scrollTo(0, document.body.scrollHeight)", null); delay(1200) }
                   val recent = parseList(Shopee.jsString(w.eval(Shopee.COLLECT_IDS_JS))).take(vm.maxOrders)
 
@@ -793,6 +804,7 @@ jobs:
 
               LaunchedEffect(web) {
                   val w = web ?: return@LaunchedEffect
+                  try {
                   var added = 0
                   if (session.addName != null) {
                       status = "Đăng nhập tài khoản mới…"
@@ -801,6 +813,7 @@ jobs:
                       delay(700)
                       w.loadUrl(Shopee.LIST_URL)
                       if (!waitForList(w, session.addName)) { onClose(); return@LaunchedEffect }
+                      if (!Shopee.loggedIn()) { status = "Chưa đăng nhập được, hãy thử lại."; return@LaunchedEffect }
                       val acc = vm.addAccount(session.addName, Shopee.snapshotCookie())
                       added += syncAccount(w, acc, force = true, alreadyOnList = true)
                   } else {
@@ -811,13 +824,19 @@ jobs:
                       for (acc in vm.accounts.toList()) added += syncAccount(w, acc, session.force, alreadyOnList = false)
                   }
                   onFinished(added, vm.pending.size)
+                  } catch (e: kotlinx.coroutines.CancellationException) {
+                      throw e
+                  } catch (e: Exception) {
+                      status = "Lỗi: ${e.javaClass.simpleName} ${e.message.orEmpty()}"
+                  }
               }
 
-              Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+              Dialog(onDismissRequest = {}, properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnBackPress = false, dismissOnClickOutside = false)) {
                   Surface(Modifier.fillMaxSize()) {
                       Column(Modifier.statusBarsPadding()) {
                           Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                               Text(status, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                              TextButton(onClick = { web?.let { if (it.canGoBack()) it.goBack() } }) { Text("←") }
                               if (needLogin) TextButton(onClick = { skip[0] = true }) { Text("Bỏ qua") }
                               TextButton(onClick = {
                                   val w = web ?: return@TextButton
@@ -841,8 +860,10 @@ jobs:
                                       CookieManager.getInstance().setAcceptCookie(true)
                                       CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
                                       val early = WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
-                                      if (early) WebViewCompat.addDocumentStartJavaScript(
-                                          this, Shopee.HOOK_JS, setOf("https://shopee.vn", "https://*.shopee.vn"))
+                                      if (early) runCatching {
+                                          WebViewCompat.addDocumentStartJavaScript(
+                                              this, Shopee.HOOK_JS, setOf("https://shopee.vn", "https://*.shopee.vn"))
+                                      }
                                       webViewClient = object : WebViewClient() {
                                           override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
                                               if (!early) view.evaluateJavascript(Shopee.HOOK_JS, null)
