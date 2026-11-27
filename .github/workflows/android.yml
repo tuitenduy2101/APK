@@ -257,7 +257,7 @@ jobs:
 
               // ---------- Shopee: mở / đóng ----------
               fun openShopeeSync(force: Boolean = true) { shopeeSession = ShopeeSession(null, force) }
-              fun openShopeeAdd(name: String) { shopeeSession = ShopeeSession(name, true) }
+              fun openShopeeAdd(name: String) { shopeeSession = ShopeeSession(name.ifBlank { "Tài khoản ${accounts.size + 1}" }, true) }
               fun closeShopee() { shopeeSession = null }
               /** Gọi 1 lần khi app mở */
               fun onAppOpened() {
@@ -578,6 +578,7 @@ jobs:
           import androidx.activity.ComponentActivity
           import androidx.compose.foundation.layout.Column
           import androidx.compose.foundation.layout.Row
+          import androidx.compose.foundation.layout.Spacer
           import androidx.compose.foundation.layout.fillMaxSize
           import androidx.compose.foundation.layout.fillMaxWidth
           import androidx.compose.foundation.layout.padding
@@ -614,6 +615,7 @@ jobs:
 
           object Shopee {
               const val LIST_URL = "https://shopee.vn/user/purchase/"
+              const val LOGIN_URL = "https://shopee.vn/buyer/login"
               private const val SITE = "https://shopee.vn"
 
               /** Cookie phiên đăng nhập hiện tại của WebView (không có mật khẩu) */
@@ -638,7 +640,7 @@ jobs:
 
               /** Ghi lại phản hồi /api/v4/ mà chính trang Shopee gọi (đã có chữ ký của Shopee) để đọc mã đơn */
               const val HOOK_JS = """
-          (function(){ if(window.__capHooked) return; window.__capHooked=true; window.__cap=[];
+          (function(){ if(location.pathname.indexOf('/user/purchase')!==0) return; if(window.__capHooked) return; window.__capHooked=true; window.__cap=[];
            function keep(u,t){ try{ if(u && String(u).indexOf('/api/v4/')>-1 && t){ window.__cap.push(String(t).slice(0,400000)); if(window.__cap.length>40) window.__cap.shift(); } }catch(e){} }
            var oo=XMLHttpRequest.prototype.open;
            XMLHttpRequest.prototype.open=function(m,u){ this.__u=u; this.addEventListener('load',function(){ try{ keep(this.__u,this.responseText); }catch(e){} }); return oo.apply(this,arguments); };
@@ -755,6 +757,7 @@ jobs:
                   vm.updateCookie(acc.id, Shopee.snapshotCookie())
 
                   status = "[$label] Đang đọc danh sách đơn…"
+                  if (alreadyOnList) w.loadUrl(Shopee.LIST_URL)
                   delay(2500)
                   if (!Uri.parse(w.url.orEmpty()).path.orEmpty().startsWith("/user/purchase")) {
                       if (!waitForList(w, label)) { status = "[$label] Đã bỏ qua"; return 0 }
@@ -811,7 +814,7 @@ jobs:
                       w.loadUrl("about:blank")
                       Shopee.resetCookies(null)
                       delay(700)
-                      w.loadUrl(Shopee.LIST_URL)
+                      w.loadUrl(Shopee.LOGIN_URL)
                       if (!waitForList(w, session.addName)) { onClose(); return@LaunchedEffect }
                       if (!Shopee.loggedIn()) { status = "Chưa đăng nhập được, hãy thử lại."; return@LaunchedEffect }
                       val acc = vm.addAccount(session.addName, Shopee.snapshotCookie())
@@ -834,10 +837,12 @@ jobs:
               Dialog(onDismissRequest = {}, properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnBackPress = false, dismissOnClickOutside = false)) {
                   Surface(Modifier.fillMaxSize()) {
                       Column(Modifier.statusBarsPadding()) {
-                          Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                              Text(status, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                          Text(status, Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 6.dp), style = MaterialTheme.typography.bodyMedium)
+                          Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                               TextButton(onClick = { web?.let { if (it.canGoBack()) it.goBack() } }) { Text("←") }
+                              TextButton(onClick = { web?.reload() }) { Text("Tải lại") }
                               if (needLogin) TextButton(onClick = { skip[0] = true }) { Text("Bỏ qua") }
+                              Spacer(Modifier.weight(1f))
                               TextButton(onClick = {
                                   val w = web ?: return@TextButton
                                   scope.launch {
@@ -855,6 +860,9 @@ jobs:
                                   WebView(c).apply {
                                       settings.javaScriptEnabled = true
                                       settings.domStorageEnabled = true
+                                      settings.javaScriptCanOpenWindowsAutomatically = true
+                                      settings.loadWithOverviewMode = true
+                                      settings.useWideViewPort = true
                                       settings.userAgentString = settings.userAgentString
                                           .replace("; wv", "").replace(Regex("Version/\\d+\\.\\d+ "), "")
                                       CookieManager.getInstance().setAcceptCookie(true)
