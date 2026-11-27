@@ -51,6 +51,7 @@ jobs:
               implementation("androidx.core:core-ktx:1.13.1")
               implementation("com.squareup.okhttp3:okhttp:4.12.0")
               implementation("org.jsoup:jsoup:1.17.2")
+              implementation("androidx.webkit:webkit:1.11.0")
           }
           CHECKDON_EOF
           mkdir -p proj/$(dirname app/src/main/AndroidManifest.xml)
@@ -160,6 +161,8 @@ jobs:
               val state: CheckState = CheckState.IDLE,
               val error: String = "",
               val history: List<TrackEvent> = emptyList(),
+              val shopeeOrderId: String = "",
+              val account: String = "",
           ) {
               fun category(): Category = when (state) {
                   CheckState.ERROR -> Category.ERROR
@@ -176,6 +179,26 @@ jobs:
           }
 
           data class TrackResult(val status: String, val time: String, val history: List<TrackEvent>)
+
+          /** Tài khoản Shopee: lưu cookie phiên đăng nhập (không lưu mật khẩu) */
+          data class ShopeeAccount(
+              val id: String = UUID.randomUUID().toString(),
+              val name: String,
+              val cookie: String,
+              val lastSync: Long = 0,
+          )
+
+          /** Đơn Shopee đã thấy nhưng chưa có mã vận đơn -> thử lại ở các lần lấy sau */
+          data class PendingOrder(
+              val accountId: String,
+              val accountName: String,
+              val orderId: String,
+              val firstSeen: Long,
+              val lastTried: Long,
+              val tries: Int,
+          )
+
+          data class ShopeeSession(val addName: String? = null, val force: Boolean = true)
           CHECKDON_EOF
           mkdir -p proj/$(dirname app/src/main/java/com/checkdon/app/OrderViewModel.kt)
           cat > proj/app/src/main/java/com/checkdon/app/OrderViewModel.kt <<'CHECKDON_EOF'
@@ -201,6 +224,9 @@ jobs:
               private val prefs = app.getSharedPreferences("checkdon", Context.MODE_PRIVATE)
 
               val orders = mutableStateListOf<Order>()
+              val accounts = mutableStateListOf<ShopeeAccount>()
+              val pending = mutableStateListOf<PendingOrder>()
+              private val seen = LinkedHashSet<String>()   // mã đơn Shopee đã lấy/bỏ -> không lấy lại
 
               /** Thời gian nghỉ giữa 2 request (ms) */
               var delayMs by mutableIntStateOf(prefs.getInt("DelayTime", 1000)); private set
@@ -209,14 +235,102 @@ jobs:
               var running by mutableStateOf(false); private set
               var progress by mutableStateOf(""); private set
 
+              /** Shopee */
+              var shopeeSession by mutableStateOf<ShopeeSession?>(null); private set
+              var autoShopee by mutableStateOf(prefs.getBoolean("AutoShopee", false)); private set
+              var maxOrders by mutableIntStateOf(prefs.getInt("MaxOrders", 15)); private set
+              /** Tự động lấy: đơn chưa có mã chỉ thử lại sau tối thiểu bấy nhiêu giờ */
+              var retryHours by mutableIntStateOf(prefs.getInt("RetryHours", 2)); private set
+
+              private var autoStarted = false
               private var job: Job? = null
 
-              init { load() }
+              init { load(); loadShopee() }
 
               val failedCount get() = orders.count { it.state == CheckState.ERROR }
 
               fun updateDelay(v: Int) { delayMs = v.coerceIn(0, 10000); prefs.edit().putInt("DelayTime", delayMs).apply() }
               fun updateAutoRetry(v: Int) { autoRetry = v.coerceIn(0, 5); prefs.edit().putInt("AutoRetry", autoRetry).apply() }
+              fun updateAutoShopee(v: Boolean) { autoShopee = v; prefs.edit().putBoolean("AutoShopee", v).apply() }
+              fun updateMaxOrders(v: Int) { maxOrders = v.coerceIn(5, 30); prefs.edit().putInt("MaxOrders", maxOrders).apply() }
+              fun updateRetryHours(v: Int) { retryHours = v.coerceIn(1, 12); prefs.edit().putInt("RetryHours", retryHours).apply() }
+
+              // ---------- Shopee: mở / đóng ----------
+              fun openShopeeSync(force: Boolean = true) { shopeeSession = ShopeeSession(null, force) }
+              fun openShopeeAdd(name: String) { shopeeSession = ShopeeSession(name, true) }
+              fun closeShopee() { shopeeSession = null }
+              /** Gọi 1 lần khi app mở */
+              fun onAppOpened() {
+                  if (autoStarted) return
+                  autoStarted = true
+                  if (autoShopee && accounts.isNotEmpty()) openShopeeSync(force = false)
+              }
+              /** Tra các đơn mới thêm (chưa tra) */
+              fun checkPending() = run(orders.filter { it.state == CheckState.IDLE }.map { it.id })
+
+              // ---------- Shopee: tài khoản ----------
+              fun addAccount(name: String, cookie: String): ShopeeAccount {
+                  val a = ShopeeAccount(name = name.ifBlank { "Tài khoản ${accounts.size + 1}" }, cookie = cookie)
+                  accounts.add(a); saveShopee(); return a
+              }
+              fun updateCookie(id: String, cookie: String) {
+                  if (!("SPC_EC" in cookie || "SPC_ST" in cookie)) return
+                  val i = accounts.indexOfFirst { it.id == id }
+                  if (i >= 0) { accounts[i] = accounts[i].copy(cookie = cookie); saveShopee() }
+              }
+              fun markSynced(id: String) {
+                  val i = accounts.indexOfFirst { it.id == id }
+                  if (i >= 0) { accounts[i] = accounts[i].copy(lastSync = System.currentTimeMillis()); saveShopee() }
+              }
+              fun removeAccount(id: String) {
+                  accounts.removeAll { it.id == id }; pending.removeAll { it.accountId == id }; saveShopee()
+              }
+
+              // ---------- Shopee: đơn / mã vận đơn / đơn chờ mã ----------
+              fun isSeen(orderId: String) = orderId in seen
+              fun forgetSeen() { seen.clear(); saveShopee() }
+
+              /** Thêm các mã vận đơn của 1 đơn Shopee. Trả về số đơn mới thêm. Không có mã hợp lệ -> vào danh sách chờ mã */
+              fun addShopeeCodes(acc: ShopeeAccount, orderId: String, codes: List<String>): Int {
+                  val valid = codes.map { it.uppercase() }.distinct().filter { Carrier.detect(it) != null }
+                  if (valid.isEmpty()) { markPending(acc, orderId); return 0 }
+                  var added = 0
+                  for (code in valid) {
+                      if (orders.any { it.code == code }) continue
+                      orders.add(Order(
+                          code = code, carrier = Carrier.detect(code)!!,
+                          note = "Shopee · ${acc.name} · #${orderId.takeLast(6)}",
+                          shopeeOrderId = orderId, account = acc.name,
+                      ))
+                      added++
+                  }
+                  seen.add(orderId)
+                  pending.removeAll { it.accountId == acc.id && it.orderId == orderId }
+                  save(); saveShopee()
+                  return added
+              }
+
+              /** Đơn đã huỷ / không cần theo dõi nữa */
+              fun dropShopeeOrder(acc: ShopeeAccount, orderId: String) {
+                  seen.add(orderId)
+                  pending.removeAll { it.accountId == acc.id && it.orderId == orderId }
+                  saveShopee()
+              }
+
+              /** Đơn chưa có mã vận đơn: nhớ lại để thử tiếp. Bỏ sau 14 ngày hoặc 40 lần thử */
+              fun markPending(acc: ShopeeAccount, orderId: String) {
+                  val now = System.currentTimeMillis()
+                  val i = pending.indexOfFirst { it.accountId == acc.id && it.orderId == orderId }
+                  if (i < 0) {
+                      pending.add(PendingOrder(acc.id, acc.name, orderId, now, now, 1))
+                  } else {
+                      val p = pending[i]
+                      if (now - p.firstSeen > 14L * 24 * 3600 * 1000 || p.tries >= 40) {
+                          pending.removeAt(i); seen.add(orderId)
+                      } else pending[i] = p.copy(lastTried = now, tries = p.tries + 1)
+                  }
+                  saveShopee()
+              }
 
               // ---------- nhập dữ liệu ----------
               /** Mỗi dòng: mã, sđt, ghi chú (ngăn cách bằng , ; tab hoặc khoảng trắng). Trả về (đã thêm, bỏ qua) */
@@ -254,19 +368,19 @@ jobs:
                   running = true
                   job = viewModelScope.launch {
                       try {
-                          var pending = ids
+                          var pendingIds = ids
                           var round = 0
-                          while (pending.isNotEmpty()) {
-                              pending.forEachIndexed { n, id ->
-                                  progress = (if (round == 0) "" else "Thử lại #$round · ") + "${n + 1}/${pending.size}"
+                          while (pendingIds.isNotEmpty()) {
+                              pendingIds.forEachIndexed { n, id ->
+                                  progress = (if (round == 0) "" else "Thử lại #$round · ") + "${n + 1}/${pendingIds.size}"
                                   checkOne(id)
-                                  if (n < pending.size - 1 && delayMs > 0) delay(delayMs.toLong())
+                                  if (n < pendingIds.size - 1 && delayMs > 0) delay(delayMs.toLong())
                               }
                               save()
                               if (round >= autoRetry) break
-                              pending = orders.filter { it.state == CheckState.ERROR }.map { it.id }
+                              pendingIds = orders.filter { it.state == CheckState.ERROR }.map { it.id }
                               round++
-                              if (pending.isNotEmpty()) delay(maxOf(delayMs, 500).toLong())
+                              if (pendingIds.isNotEmpty()) delay(maxOf(delayMs, 500).toLong())
                           }
                       } finally {
                           for (i in orders.indices) if (orders[i].state == CheckState.LOADING) orders[i] = orders[i].copy(state = CheckState.IDLE)
@@ -303,6 +417,7 @@ jobs:
                           .put("id", o.id).put("code", o.code).put("phone", o.phone).put("note", o.note)
                           .put("carrier", o.carrier.name).put("status", o.status).put("lastTime", o.lastTime)
                           .put("state", o.state.name).put("error", o.error)
+                          .put("sid", o.shopeeOrderId).put("acc", o.account)
                           .put("history", JSONArray().also { h ->
                               o.history.forEach { e -> h.put(JSONObject().put("t", e.time).put("x", e.text)) }
                           }))
@@ -323,8 +438,425 @@ jobs:
                               note = j.optString("note"), carrier = Carrier.valueOf(j.getString("carrier")),
                               status = j.optString("status"), lastTime = j.optString("lastTime"),
                               state = if (st == CheckState.LOADING) CheckState.IDLE else st, error = j.optString("error"),
+                              shopeeOrderId = j.optString("sid"), account = j.optString("acc"),
                               history = (0 until h.length()).map { TrackEvent(h.getJSONObject(it).optString("t"), h.getJSONObject(it).optString("x")) },
                           ))
+                      }
+                  }
+              }
+
+              private fun saveShopee() {
+                  val acc = JSONArray()
+                  accounts.forEach { acc.put(JSONObject().put("id", it.id).put("name", it.name).put("cookie", it.cookie).put("last", it.lastSync)) }
+                  val pen = JSONArray()
+                  pending.forEach {
+                      pen.put(JSONObject().put("acc", it.accountId).put("name", it.accountName).put("oid", it.orderId)
+                          .put("first", it.firstSeen).put("last", it.lastTried).put("tries", it.tries))
+                  }
+                  val sn = JSONArray(); seen.toList().takeLast(3000).forEach { sn.put(it) }
+                  prefs.edit().putString("accounts", acc.toString()).putString("pending", pen.toString()).putString("seen", sn.toString()).apply()
+              }
+
+              private fun loadShopee() {
+                  runCatching {
+                      JSONArray(prefs.getString("accounts", "[]")).let { a ->
+                          for (i in 0 until a.length()) a.getJSONObject(i).let {
+                              accounts.add(ShopeeAccount(it.getString("id"), it.getString("name"), it.getString("cookie"), it.optLong("last")))
+                          }
+                      }
+                      JSONArray(prefs.getString("pending", "[]")).let { a ->
+                          for (i in 0 until a.length()) a.getJSONObject(i).let {
+                              pending.add(PendingOrder(it.getString("acc"), it.optString("name"), it.getString("oid"), it.optLong("first"), it.optLong("last"), it.optInt("tries", 1)))
+                          }
+                      }
+                      JSONArray(prefs.getString("seen", "[]")).let { a -> for (i in 0 until a.length()) seen.add(a.getString(i)) }
+                  }
+              }
+          }
+          CHECKDON_EOF
+          mkdir -p proj/$(dirname app/src/main/java/com/checkdon/app/ShopeeSheet.kt)
+          cat > proj/app/src/main/java/com/checkdon/app/ShopeeSheet.kt <<'CHECKDON_EOF'
+          @file:OptIn(ExperimentalMaterial3Api::class)
+
+          package com.checkdon.app
+
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.rememberScrollState
+          import androidx.compose.foundation.verticalScroll
+          import androidx.compose.material.icons.Icons
+          import androidx.compose.material.icons.filled.Delete
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.text.font.FontWeight
+          import androidx.compose.ui.unit.dp
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+
+          private fun fmt(ms: Long) = if (ms <= 0) "chưa lần nào" else SimpleDateFormat("dd/MM HH:mm", Locale.US).format(Date(ms))
+
+          @Composable
+          fun ShopeeSheet(vm: OrderViewModel, onClose: () -> Unit) {
+              var showName by remember { mutableStateOf(false) }
+              var name by remember { mutableStateOf("") }
+              var confirmDelete by remember { mutableStateOf<ShopeeAccount?>(null) }
+
+              ModalBottomSheet(onDismissRequest = onClose) {
+                  Column(
+                      Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 24.dp).navigationBarsPadding(),
+                      verticalArrangement = Arrangement.spacedBy(8.dp),
+                  ) {
+                      Text("Tài khoản Shopee", style = MaterialTheme.typography.titleMedium)
+                      if (vm.accounts.isEmpty()) {
+                          Text("Chưa có tài khoản. Bấm “Thêm tài khoản”, đăng nhập Shopee trong khung hiện ra. Có thể thêm nhiều tài khoản.",
+                              style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                      }
+                      vm.accounts.forEach { a ->
+                          Row(verticalAlignment = Alignment.CenterVertically) {
+                              Column(Modifier.weight(1f)) {
+                                  Text(a.name, fontWeight = FontWeight.SemiBold)
+                                  Text("Lấy lần cuối: ${fmt(a.lastSync)} · chờ mã: ${vm.pending.count { it.accountId == a.id }}",
+                                      style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                              }
+                              IconButton(onClick = { confirmDelete = a }) { Icon(Icons.Default.Delete, "Xoá tài khoản") }
+                          }
+                      }
+                      Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                          OutlinedButton(onClick = { name = ""; showName = true }) { Text("Thêm tài khoản") }
+                          Button(modifier = Modifier.weight(1f), enabled = vm.accounts.isNotEmpty() && !vm.running,
+                              onClick = { vm.openShopeeSync(force = true); onClose() }) { Text("Lấy đơn tất cả TK") }
+                      }
+
+                      HorizontalDivider(Modifier.padding(vertical = 6.dp))
+                      Text("Đơn chưa có mã vận đơn (${vm.pending.size})", style = MaterialTheme.typography.titleMedium)
+                      Text("Đơn mới mua thường 1–2 ngày sau mới có mã. App nhớ các đơn này và tự thử lại mỗi lần lấy đơn " +
+                          "(khi tự động: cách nhau tối thiểu ${vm.retryHours} giờ; khi bấm tay: thử ngay). Bỏ sau 14 ngày hoặc 40 lần thử; đơn đã huỷ sẽ tự bỏ.",
+                          style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                      if (vm.pending.isEmpty()) Text("Không có đơn nào đang chờ.", style = MaterialTheme.typography.bodyMedium)
+                      vm.pending.sortedBy { it.firstSeen }.forEach { p ->
+                          Text("⏳ [${p.accountName}] #${p.orderId.takeLast(6)} · thấy ${fmt(p.firstSeen)} · thử ${p.tries} lần (gần nhất ${fmt(p.lastTried)})",
+                              style = MaterialTheme.typography.bodyMedium)
+                      }
+                      TextButton(onClick = { vm.forgetSeen() }) { Text("Quên các đơn đã lấy (lần sau lấy lại từ đầu)") }
+                  }
+              }
+
+              if (showName) AlertDialog(
+                  onDismissRequest = { showName = false },
+                  title = { Text("Tên gợi nhớ cho tài khoản") },
+                  text = { OutlinedTextField(value = name, onValueChange = { name = it }, singleLine = true, placeholder = { Text("VD: Nick chính") }) },
+                  confirmButton = { TextButton(onClick = { showName = false; vm.openShopeeAdd(name.trim()); onClose() }) { Text("Đăng nhập") } },
+                  dismissButton = { TextButton(onClick = { showName = false }) { Text("Huỷ") } },
+              )
+              confirmDelete?.let { a ->
+                  AlertDialog(
+                      onDismissRequest = { confirmDelete = null },
+                      title = { Text("Xoá tài khoản “${a.name}”?") },
+                      text = { Text("Chỉ xoá phiên đăng nhập và danh sách chờ mã của tài khoản này. Các đơn đã lấy vẫn giữ.") },
+                      confirmButton = { TextButton(onClick = { vm.removeAccount(a.id); confirmDelete = null }) { Text("Xoá") } },
+                      dismissButton = { TextButton(onClick = { confirmDelete = null }) { Text("Huỷ") } },
+                  )
+              }
+          }
+          CHECKDON_EOF
+          mkdir -p proj/$(dirname app/src/main/java/com/checkdon/app/ShopeeSync.kt)
+          cat > proj/app/src/main/java/com/checkdon/app/ShopeeSync.kt <<'CHECKDON_EOF'
+          package com.checkdon.app
+
+          import android.annotation.SuppressLint
+          import android.content.Context
+          import android.content.ContextWrapper
+          import android.graphics.Bitmap
+          import android.net.Uri
+          import android.webkit.CookieManager
+          import android.webkit.WebResourceRequest
+          import android.webkit.WebStorage
+          import android.webkit.WebView
+          import android.webkit.WebViewClient
+          import androidx.activity.ComponentActivity
+          import androidx.compose.foundation.layout.Column
+          import androidx.compose.foundation.layout.Row
+          import androidx.compose.foundation.layout.fillMaxSize
+          import androidx.compose.foundation.layout.fillMaxWidth
+          import androidx.compose.foundation.layout.padding
+          import androidx.compose.foundation.layout.statusBarsPadding
+          import androidx.compose.material3.MaterialTheme
+          import androidx.compose.material3.Surface
+          import androidx.compose.material3.Text
+          import androidx.compose.material3.TextButton
+          import androidx.compose.runtime.Composable
+          import androidx.compose.runtime.DisposableEffect
+          import androidx.compose.runtime.LaunchedEffect
+          import androidx.compose.runtime.getValue
+          import androidx.compose.runtime.mutableStateOf
+          import androidx.compose.runtime.remember
+          import androidx.compose.runtime.rememberCoroutineScope
+          import androidx.compose.runtime.setValue
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.unit.dp
+          import androidx.compose.ui.viewinterop.AndroidView
+          import androidx.compose.ui.window.Dialog
+          import androidx.compose.ui.window.DialogProperties
+          import androidx.lifecycle.Lifecycle
+          import androidx.webkit.WebViewCompat
+          import androidx.webkit.WebViewFeature
+          import kotlinx.coroutines.delay
+          import kotlinx.coroutines.launch
+          import kotlinx.coroutines.suspendCancellableCoroutine
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import org.json.JSONTokener
+          import kotlin.coroutines.resume
+
+          object Shopee {
+              const val LIST_URL = "https://shopee.vn/user/purchase/"
+              private const val SITE = "https://shopee.vn"
+
+              /** Cookie phiên đăng nhập hiện tại của WebView (không có mật khẩu) */
+              fun snapshotCookie(): String = CookieManager.getInstance().getCookie(SITE).orEmpty()
+
+              fun loggedIn(): Boolean = snapshotCookie().let { "SPC_EC" in it || "SPC_ST" in it }
+
+              /** Xoá phiên cũ rồi nạp cookie của 1 tài khoản (null = để trống để đăng nhập tài khoản mới) */
+              suspend fun resetCookies(cookie: String?) {
+                  val cm = CookieManager.getInstance()
+                  suspendCancellableCoroutine<Unit> { c -> cm.removeAllCookies { c.resume(Unit) } }
+                  WebStorage.getInstance().deleteAllData()
+                  cookie?.split(";")?.map { it.trim() }?.filter { it.contains("=") }?.forEach {
+                      cm.setCookie(SITE, "$it; Domain=.shopee.vn; Path=/; Secure; Max-Age=2592000")
+                  }
+                  cm.flush()
+              }
+
+              fun jsString(v: String?): String = try {
+                  (JSONTokener(v ?: "null").nextValue() as? String).orEmpty()
+              } catch (e: Exception) { "" }
+
+              /** Ghi lại phản hồi /api/v4/ mà chính trang Shopee gọi (đã có chữ ký của Shopee) để đọc mã đơn */
+              const val HOOK_JS = """
+          (function(){ if(window.__capHooked) return; window.__capHooked=true; window.__cap=[];
+           function keep(u,t){ try{ if(u && String(u).indexOf('/api/v4/')>-1 && t){ window.__cap.push(String(t).slice(0,400000)); if(window.__cap.length>40) window.__cap.shift(); } }catch(e){} }
+           var oo=XMLHttpRequest.prototype.open;
+           XMLHttpRequest.prototype.open=function(m,u){ this.__u=u; this.addEventListener('load',function(){ try{ keep(this.__u,this.responseText); }catch(e){} }); return oo.apply(this,arguments); };
+           var of=window.fetch;
+           if(of){ window.fetch=function(){ var a=arguments[0]; var u=(a&&a.url)?a.url:a; return of.apply(this,arguments).then(function(r){ try{ r.clone().text().then(function(t){ keep(u,t); }); }catch(e){} return r; }); }; }
+          })();
+          """
+
+              const val COLLECT_IDS_JS = """
+          (function(){var arr=[];function add(i){if(arr.indexOf(i)<0)arr.push(i);}
+          var as=document.querySelectorAll('a[href*="/user/purchase/order/"]');
+          for(var k=0;k<as.length;k++){var m=as[k].getAttribute('href').match(/order\/(\d{8,})/);if(m)add(m[1]);}
+          var cap=window.__cap||[];
+          for(var j=0;j<cap.length;j++){var re=/"order_id"\s*:\s*(\d{8,})/g,x;while((x=re.exec(cap[j])))add(x[1]);}
+          return JSON.stringify(arr);})()
+          """
+
+              /** Trả về {codes:[...], cancelled:bool, len:số ký tự trang} */
+              const val SCAN_JS = """
+          (function(){var found=[];function add(c){if(found.indexOf(c)<0)found.push(c);}
+          var txt=document.body?document.body.innerText:'';
+          var re=/SPX[A-Z]{2}[0-9A-Z]{8,16}/g,m;while((m=re.exec(txt)))add(m[0]);
+          var cap=window.__cap||[];
+          for(var i=0;i<cap.length;i++){var t=cap[i];
+           var r2=/"tracking_(?:number|no)"\s*:\s*"([A-Za-z0-9]{6,25})"/g,x;while((x=r2.exec(t)))add(x[1]);
+           var r3=/SPX[A-Z]{2}[0-9A-Z]{8,16}/g;while((x=r3.exec(t)))add(x[0]);}
+          var canc=/(Đã|ĐÃ|đã) (hủy|huỷ|HỦY|HUỶ)/.test(txt);
+          return JSON.stringify({codes:found,cancelled:canc,len:txt.length});})()
+          """
+          }
+
+          private class Scan(val codes: List<String>, val cancelled: Boolean, val len: Int)
+
+          private suspend fun WebView.eval(js: String): String = suspendCancellableCoroutine { c ->
+              evaluateJavascript(js) { c.resume(it ?: "null") }
+          }
+
+          private fun parseList(json: String): List<String> = runCatching {
+              val a = JSONArray(json)
+              (0 until a.length()).map { a.getString(it) }
+          }.getOrDefault(emptyList())
+
+          private suspend fun WebView.scan(): Scan = runCatching {
+              val o = JSONObject(Shopee.jsString(eval(Shopee.SCAN_JS)))
+              Scan(parseList(o.getJSONArray("codes").toString()), o.optBoolean("cancelled"), o.optInt("len"))
+          }.getOrDefault(Scan(emptyList(), false, 0))
+
+          private fun Context.findActivity(): ComponentActivity? {
+              var c: Context = this
+              while (c is ContextWrapper) { if (c is ComponentActivity) return c; c = c.baseContext }
+              return null
+          }
+
+          @SuppressLint("SetJavaScriptEnabled")
+          @Composable
+          fun ShopeeSyncDialog(
+              vm: OrderViewModel,
+              session: ShopeeSession,
+              onFinished: (added: Int, pending: Int) -> Unit,
+              onClose: () -> Unit,
+          ) {
+              var web by remember { mutableStateOf<WebView?>(null) }
+              var status by remember { mutableStateOf("Đang mở Shopee…") }
+              var needLogin by remember { mutableStateOf(false) }
+              val skip = remember { booleanArrayOf(false) }
+              val ctx = LocalContext.current
+              val scope = rememberCoroutineScope()
+
+              DisposableEffect(Unit) { onDispose { CookieManager.getInstance().flush() } }
+
+              /** Không chạy nền: khi app không còn ở màn hình thì tạm dừng, quay lại mới làm tiếp */
+              suspend fun awaitForeground() {
+                  val lc = ctx.findActivity()?.lifecycle ?: return
+                  while (!lc.currentState.isAtLeast(Lifecycle.State.RESUMED)) delay(500)
+              }
+
+              /** Chờ vào trang "Đơn mua". Nếu chưa/đã hết đăng nhập thì chờ bạn đăng nhập hoặc bấm Bỏ qua. false = bỏ qua */
+              suspend fun waitForList(w: WebView, label: String): Boolean {
+                  var redirected = false
+                  skip[0] = false; needLogin = false
+                  while (true) {
+                      delay(1000); awaitForeground()
+                      if (skip[0]) { needLogin = false; return false }
+                      val u = w.url.orEmpty()
+                      val path = Uri.parse(u).path.orEmpty()
+                      if (path.startsWith("/user/purchase") && !path.contains("/order/")) { needLogin = false; return true }
+                      val onLogin = "login" in u || "verify" in u || "authenticate" in u
+                      if (!onLogin && !redirected && Shopee.loggedIn() && !path.startsWith("/user/purchase")) {
+                          redirected = true; w.loadUrl(Shopee.LIST_URL)
+                      }
+                      needLogin = onLogin
+                      status = if (onLogin) "[$label] Hãy đăng nhập trong khung bên dưới (hoặc bấm Bỏ qua)…" else "[$label] Đang tải trang…"
+                  }
+              }
+
+              /** Lấy đơn của 1 tài khoản. Trả về số đơn mới thêm */
+              suspend fun syncAccount(w: WebView, acc: ShopeeAccount, force: Boolean, alreadyOnList: Boolean): Int {
+                  val label = acc.name
+                  if (!alreadyOnList) {
+                      status = "[$label] Đang nạp phiên đăng nhập…"
+                      w.loadUrl("about:blank")
+                      Shopee.resetCookies(acc.cookie)
+                      delay(700)
+                      w.loadUrl(Shopee.LIST_URL)
+                      if (!waitForList(w, label)) { status = "[$label] Đã bỏ qua"; return 0 }
+                  }
+                  vm.updateCookie(acc.id, Shopee.snapshotCookie())
+
+                  status = "[$label] Đang đọc danh sách đơn…"
+                  delay(2500)
+                  repeat(3) { awaitForeground(); w.evaluateJavascript("window.scrollTo(0, document.body.scrollHeight)", null); delay(1200) }
+                  val recent = parseList(Shopee.jsString(w.eval(Shopee.COLLECT_IDS_JS))).take(vm.maxOrders)
+
+                  // chỉ mở: đơn mới chưa lấy + đơn đang chờ mã (nếu đủ giờ thử lại hoặc bấm lấy thủ công)
+                  val now = System.currentTimeMillis()
+                  val gap = vm.retryHours * 3600_000L
+                  val pend = vm.pending.filter { it.accountId == acc.id }
+                  val todo = (recent + pend.map { it.orderId }).distinct().filter { id ->
+                      if (vm.isSeen(id)) return@filter false
+                      val p = pend.firstOrNull { it.orderId == id }
+                      force || p == null || now - p.lastTried >= gap
+                  }.take(vm.maxOrders * 2)
+
+                  var added = 0
+                  for ((i, id) in todo.withIndex()) {
+                      awaitForeground()
+                      status = "[$label] Đơn ${i + 1}/${todo.size} · #${id.takeLast(6)}"
+                      w.loadUrl("https://shopee.vn/user/purchase/order/$id")
+                      var r = Scan(emptyList(), false, 0)
+                      var ready = 0
+                      for (t in 1..12) {
+                          delay(1000); awaitForeground()
+                          val u = w.url.orEmpty()
+                          if ("login" in u) break
+                          if (!u.contains(id)) continue
+                          r = w.scan()
+                          if (r.codes.isNotEmpty() || r.cancelled) break
+                          ready = if (r.len > 500) ready + 1 else 0
+                          if (ready >= 3) break          // trang đã hiện đủ mà vẫn chưa có mã -> chờ mã
+                      }
+                      if ("login" in w.url.orEmpty()) { status = "[$label] Phiên hết hạn, lần sau hãy đăng nhập lại"; return added }
+                      when {
+                          r.codes.isNotEmpty() -> added += vm.addShopeeCodes(acc, id, r.codes)
+                          r.cancelled -> vm.dropShopeeOrder(acc, id)
+                          else -> vm.markPending(acc, id)
+                      }
+                      if (vm.delayMs > 0) delay(vm.delayMs.toLong())
+                  }
+                  vm.markSynced(acc.id)
+                  return added
+              }
+
+              LaunchedEffect(web) {
+                  val w = web ?: return@LaunchedEffect
+                  var added = 0
+                  if (session.addName != null) {
+                      status = "Đăng nhập tài khoản mới…"
+                      w.loadUrl("about:blank")
+                      Shopee.resetCookies(null)
+                      delay(700)
+                      w.loadUrl(Shopee.LIST_URL)
+                      if (!waitForList(w, session.addName)) { onClose(); return@LaunchedEffect }
+                      val acc = vm.addAccount(session.addName, Shopee.snapshotCookie())
+                      added += syncAccount(w, acc, force = true, alreadyOnList = true)
+                  } else {
+                      if (vm.accounts.isEmpty()) {
+                          status = "Chưa có tài khoản nào. Đóng cửa sổ này, mở giỏ hàng và bấm “Thêm tài khoản”."
+                          return@LaunchedEffect
+                      }
+                      for (acc in vm.accounts.toList()) added += syncAccount(w, acc, session.force, alreadyOnList = false)
+                  }
+                  onFinished(added, vm.pending.size)
+              }
+
+              Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+                  Surface(Modifier.fillMaxSize()) {
+                      Column(Modifier.statusBarsPadding()) {
+                          Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                              Text(status, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                              if (needLogin) TextButton(onClick = { skip[0] = true }) { Text("Bỏ qua") }
+                              TextButton(onClick = {
+                                  val w = web ?: return@TextButton
+                                  scope.launch {
+                                      val codes = w.scan().codes
+                                      val (a, _) = vm.add(codes.joinToString("\n") { "$it, Shopee" })
+                                      status = if (codes.isEmpty()) "Trang này không có mã vận đơn." else "Quét được ${codes.size} mã, thêm $a mới."
+                                      if (a > 0) vm.checkPending()
+                                  }
+                              }) { Text("Quét trang") }
+                              TextButton(onClick = onClose) { Text("Đóng") }
+                          }
+                          AndroidView(
+                              modifier = Modifier.weight(1f).fillMaxWidth(),
+                              factory = { c ->
+                                  WebView(c).apply {
+                                      settings.javaScriptEnabled = true
+                                      settings.domStorageEnabled = true
+                                      settings.userAgentString = settings.userAgentString
+                                          .replace("; wv", "").replace(Regex("Version/\\d+\\.\\d+ "), "")
+                                      CookieManager.getInstance().setAcceptCookie(true)
+                                      CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                                      val early = WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
+                                      if (early) WebViewCompat.addDocumentStartJavaScript(
+                                          this, Shopee.HOOK_JS, setOf("https://shopee.vn", "https://*.shopee.vn"))
+                                      webViewClient = object : WebViewClient() {
+                                          override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+                                              if (!early) view.evaluateJavascript(Shopee.HOOK_JS, null)
+                                          }
+                                          override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                                              val sc = request.url.scheme
+                                              return sc != "http" && sc != "https" && sc != "about"
+                                          }
+                                      }
+                                      web = this
+                                  }
+                              },
+                              onRelease = { it.destroy() },
+                          )
                       }
                   }
               }
@@ -491,6 +1023,7 @@ jobs:
           fun CheckDonApp(vm: OrderViewModel) {
               var showAdd by remember { mutableStateOf(false) }
               var showSettings by remember { mutableStateOf(false) }
+              var showShopeeSheet by remember { mutableStateOf(false) }
               var confirmClear by remember { mutableStateOf(false) }
               var menuOpen by remember { mutableStateOf(false) }
               var selectedId by remember { mutableStateOf<String?>(null) }
@@ -503,6 +1036,8 @@ jobs:
                   clip.setText(AnnotatedString(s))
                   scope.launch { snack.currentSnackbarData?.dismiss(); snack.showSnackbar("Đã copy!") }
               }
+
+              LaunchedEffect(Unit) { vm.onAppOpened() }
 
               val shown = vm.orders.filter { filter == null || it.category() == filter }
 
@@ -518,6 +1053,7 @@ jobs:
                               }
                           },
                           actions = {
+                              IconButton(onClick = { showShopeeSheet = true }) { Icon(Icons.Default.ShoppingCart, "Lấy đơn Shopee") }
                               IconButton(onClick = { showSettings = true }) { Icon(Icons.Default.Settings, "Set delay") }
                               Box {
                                   IconButton(onClick = { menuOpen = true }) { Icon(Icons.Default.MoreVert, "Thêm") }
@@ -589,6 +1125,19 @@ jobs:
 
               if (showAdd) AddSheet(vm) { showAdd = false }
               if (showSettings) SettingsDialog(vm) { showSettings = false }
+              if (showShopeeSheet) ShopeeSheet(vm) { showShopeeSheet = false }
+              vm.shopeeSession?.let { sess ->
+                  ShopeeSyncDialog(
+                      vm, sess,
+                      onFinished = { a, p ->
+                          vm.closeShopee(); vm.checkPending()
+                          scope.launch {
+                              snack.showSnackbar("Shopee: thêm $a đơn mới" + if (p > 0) " · $p đơn chưa có mã vận đơn (sẽ thử lại sau)" else "")
+                          }
+                      },
+                      onClose = { vm.closeShopee() },
+                  )
+              }
               selectedId?.let { id ->
                   vm.orders.firstOrNull { it.id == id }?.let { o ->
                       DetailSheet(o, onCopy = ::copy, onRecheck = { vm.check(o.id) }, canRecheck = !vm.running) { selectedId = null }
@@ -667,7 +1216,7 @@ jobs:
                   onDismissRequest = onClose,
                   title = { Text("Cài đặt tra cứu") },
                   text = {
-                      Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                      Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                           Text("Delay giữa 2 lần tra: ${vm.delayMs} ms", fontWeight = FontWeight.Medium)
                           Slider(value = vm.delayMs.toFloat(), onValueChange = { vm.updateDelay((it / 50).toInt() * 50) }, valueRange = 0f..3000f, steps = 59)
                           Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -680,6 +1229,19 @@ jobs:
                           Spacer(Modifier.height(8.dp))
                           Text(if (vm.autoRetry == 0) "Tự động check lại đơn lỗi: Tắt" else "Tự động check lại đơn lỗi: ${vm.autoRetry} vòng", fontWeight = FontWeight.Medium)
                           Slider(value = vm.autoRetry.toFloat(), onValueChange = { vm.updateAutoRetry(it.toInt()) }, valueRange = 0f..5f, steps = 4)
+
+                          HorizontalDivider(Modifier.padding(vertical = 8.dp))
+                          Text("Shopee", style = MaterialTheme.typography.titleSmall)
+                          Row(verticalAlignment = Alignment.CenterVertically) {
+                              Text("Tự lấy đơn khi mở app", Modifier.weight(1f))
+                              Switch(checked = vm.autoShopee, onCheckedChange = { vm.updateAutoShopee(it) })
+                          }
+                          Text("Số đơn gần nhất mỗi lần lấy: ${vm.maxOrders}", fontWeight = FontWeight.Medium)
+                          Slider(value = vm.maxOrders.toFloat(), onValueChange = { vm.updateMaxOrders(it.toInt()) }, valueRange = 5f..30f, steps = 4)
+                          Text("Thử lại đơn chưa có mã: cách nhau tối thiểu ${vm.retryHours} giờ (khi tự động)", fontWeight = FontWeight.Medium)
+                          Slider(value = vm.retryHours.toFloat(), onValueChange = { vm.updateRetryHours(it.toInt()) }, valueRange = 1f..12f, steps = 10)
+                          Text("Quản lý tài khoản Shopee và xem đơn chờ mã ở biểu tượng giỏ hàng.",
+                              style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                       }
                   },
                   confirmButton = { TextButton(onClick = onClose) { Text("Xong") } },
