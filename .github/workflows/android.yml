@@ -570,7 +570,11 @@ jobs:
           import android.content.ContextWrapper
           import android.graphics.Bitmap
           import android.net.Uri
+          import android.webkit.ConsoleMessage
           import android.webkit.CookieManager
+          import android.webkit.WebChromeClient
+          import android.webkit.WebResourceError
+          import android.webkit.WebResourceResponse
           import android.webkit.WebResourceRequest
           import android.webkit.WebStorage
           import android.webkit.WebView
@@ -591,6 +595,7 @@ jobs:
           import androidx.compose.runtime.DisposableEffect
           import androidx.compose.runtime.LaunchedEffect
           import androidx.compose.runtime.getValue
+          import androidx.compose.runtime.mutableIntStateOf
           import androidx.compose.runtime.mutableStateOf
           import androidx.compose.runtime.remember
           import androidx.compose.runtime.rememberCoroutineScope
@@ -706,10 +711,32 @@ jobs:
               var status by remember { mutableStateOf("Đang mở Shopee…") }
               var needLogin by remember { mutableStateOf(false) }
               val skip = remember { booleanArrayOf(false) }
+              var diag by remember { mutableStateOf("") }
+              var uaMode by remember { mutableIntStateOf(0) }
+              val uaBase = remember { arrayOf("") }
+              val lastErr = remember { arrayOf("") }
+              val uaNames = listOf("Chrome di động", "WebView gốc", "Máy tính")
+
+              fun applyUa(w: WebView, mode: Int) {
+                  w.settings.userAgentString = when (mode) {
+                      1 -> uaBase[0]
+                      2 -> "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+                      else -> uaBase[0].replace("; wv", "").replace(Regex("Version/\\d+\\.\\d+ "), "")
+                  }
+              }
               val ctx = LocalContext.current
               val scope = rememberCoroutineScope()
 
               DisposableEffect(Unit) { onDispose { CookieManager.getInstance().flush() } }
+
+              LaunchedEffect(web) {
+                  while (true) {
+                      delay(1000)
+                      val w = web ?: continue
+                      val u = Uri.parse(w.url.orEmpty())
+                      diag = "${u.host.orEmpty()}${u.path.orEmpty()} · ${w.progress}%" + if (lastErr[0].isNotEmpty()) " · ${lastErr[0]}" else ""
+                  }
+              }
 
               /** Không chạy nền: khi app không còn ở màn hình thì tạm dừng, quay lại mới làm tiếp */
               suspend fun awaitForeground() {
@@ -854,6 +881,13 @@ jobs:
                               }) { Text("Quét trang") }
                               TextButton(onClick = onClose) { Text("Đóng") }
                           }
+                          Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                              Text(diag, Modifier.weight(1f), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                              TextButton(onClick = {
+                                  uaMode = (uaMode + 1) % 3
+                                  web?.let { applyUa(it, uaMode); lastErr[0] = ""; it.reload() }
+                              }) { Text("Chế độ: ${uaNames[uaMode]}") }
+                          }
                           AndroidView(
                               modifier = Modifier.weight(1f).fillMaxWidth(),
                               factory = { c ->
@@ -863,8 +897,8 @@ jobs:
                                       settings.javaScriptCanOpenWindowsAutomatically = true
                                       settings.loadWithOverviewMode = true
                                       settings.useWideViewPort = true
-                                      settings.userAgentString = settings.userAgentString
-                                          .replace("; wv", "").replace(Regex("Version/\\d+\\.\\d+ "), "")
+                                      uaBase[0] = settings.userAgentString
+                                      applyUa(this, uaMode)
                                       CookieManager.getInstance().setAcceptCookie(true)
                                       CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
                                       val early = WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
@@ -877,8 +911,21 @@ jobs:
                                               if (!early) view.evaluateJavascript(Shopee.HOOK_JS, null)
                                           }
                                           override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                                              // chỉ chặn link mở app khác (intent://, shopee://...), còn lại cho tải bình thường
                                               val sc = request.url.scheme
-                                              return sc != "http" && sc != "https" && sc != "about"
+                                              return sc !in listOf("http", "https", "about", "blob", "data", "javascript")
+                                          }
+                                          override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+                                              if (request.isForMainFrame) lastErr[0] = "lỗi ${error.errorCode} ${error.description}"
+                                          }
+                                          override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, errorResponse: WebResourceResponse) {
+                                              if (request.isForMainFrame) lastErr[0] = "HTTP ${errorResponse.statusCode}"
+                                          }
+                                      }
+                                      webChromeClient = object : WebChromeClient() {
+                                          override fun onConsoleMessage(m: ConsoleMessage): Boolean {
+                                              if (m.messageLevel() == ConsoleMessage.MessageLevel.ERROR) lastErr[0] = "JS: " + m.message().take(60)
+                                              return false
                                           }
                                       }
                                       web = this
