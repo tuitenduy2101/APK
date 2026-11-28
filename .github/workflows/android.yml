@@ -27,7 +27,7 @@ jobs:
               namespace = "com.checkdon.app"
               compileSdk = 34
               defaultConfig {
-                  applicationId = "com.checkdon.app"
+                  applicationId = "com.checkdon.app.test"
                   minSdk = 24
                   targetSdk = 34
                   versionCode = 1
@@ -61,7 +61,7 @@ jobs:
               <uses-permission android:name="android.permission.INTERNET" />
               <application
                   android:allowBackup="true"
-                  android:label="Check Đơn"
+                  android:label="Check Đơn Test"
                   android:theme="@android:style/Theme.Material.Light.NoActionBar"
                   android:usesCleartextTraffic="false">
                   <activity
@@ -80,6 +80,8 @@ jobs:
           cat > proj/app/src/main/java/com/checkdon/app/MainActivity.kt <<'CHECKDON_EOF'
           package com.checkdon.app
 
+          import android.content.ClipboardManager
+          import android.content.Context
           import android.os.Build
           import android.os.Bundle
           import androidx.activity.ComponentActivity
@@ -95,6 +97,17 @@ jobs:
 
           class MainActivity : ComponentActivity() {
               private val vm: OrderViewModel by viewModels()
+
+              /** Mở app: nếu clipboard có mã vận đơn SPX (copy từ app Shopee) thì gợi ý thêm */
+              override fun onWindowFocusChanged(hasFocus: Boolean) {
+                  super.onWindowFocusChanged(hasFocus)
+                  if (!hasFocus) return
+                  val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                  val text = runCatching {
+                      cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString()
+                  }.getOrNull()
+                  if (!text.isNullOrBlank()) vm.onClipboard(text)
+              }
 
               /** Không chạy nền: thoát app / tắt màn hình là dừng ngay việc đang tra (xoay màn hình thì không dừng) */
               override fun onStop() {
@@ -198,7 +211,7 @@ jobs:
               val tries: Int,
           )
 
-          data class ShopeeSession(val addName: String? = null, val force: Boolean = true)
+          data class ShopeeSession(val addName: String? = null, val force: Boolean = true, val onlyId: String? = null)
           CHECKDON_EOF
           mkdir -p proj/$(dirname app/src/main/java/com/checkdon/app/OrderViewModel.kt)
           cat > proj/app/src/main/java/com/checkdon/app/OrderViewModel.kt <<'CHECKDON_EOF'
@@ -242,6 +255,11 @@ jobs:
               /** Tự động lấy: đơn chưa có mã chỉ thử lại sau tối thiểu bấy nhiêu giờ */
               var retryHours by mutableIntStateOf(prefs.getInt("RetryHours", 2)); private set
 
+              /** Mã vận đơn SPX tìm thấy trong clipboard (copy từ app Shopee) */
+              var clipCodes by mutableStateOf<List<String>>(emptyList()); private set
+              private val clipDismissed = HashSet<String>()
+              private val spxRegex = Regex("SPX[A-Z]{2}[0-9A-Z]{8,16}")
+
               private var autoStarted = false
               private var job: Job? = null
 
@@ -256,8 +274,19 @@ jobs:
               fun updateRetryHours(v: Int) { retryHours = v.coerceIn(1, 12); prefs.edit().putInt("RetryHours", retryHours).apply() }
 
               // ---------- Shopee: mở / đóng ----------
+              fun onClipboard(text: String) {
+                  clipCodes = spxRegex.findAll(text.uppercase()).map { it.value }.distinct()
+                      .filter { c -> c !in clipDismissed && orders.none { it.code == c } }.toList()
+              }
+              fun acceptClip() {
+                  val l = clipCodes; clipCodes = emptyList(); clipDismissed.addAll(l)
+                  add(l.joinToString("\n") { "$it, Clipboard" }); checkPending()
+              }
+              fun dismissClip() { clipDismissed.addAll(clipCodes); clipCodes = emptyList() }
+
               fun openShopeeSync(force: Boolean = true) { shopeeSession = ShopeeSession(null, force) }
               fun openShopeeAdd(name: String) { shopeeSession = ShopeeSession(name.ifBlank { "Tài khoản ${accounts.size + 1}" }, true) }
+              fun openShopeeSyncOne(id: String) { shopeeSession = ShopeeSession(null, true, id) }
               fun closeShopee() { shopeeSession = null }
               /** Gọi 1 lần khi app mở */
               fun onAppOpened() {
@@ -489,6 +518,7 @@ jobs:
           import androidx.compose.runtime.*
           import androidx.compose.ui.Alignment
           import androidx.compose.ui.Modifier
+          import androidx.compose.ui.platform.LocalClipboardManager
           import androidx.compose.ui.text.font.FontWeight
           import androidx.compose.ui.unit.dp
           import java.text.SimpleDateFormat
@@ -502,6 +532,11 @@ jobs:
               var showName by remember { mutableStateOf(false) }
               var name by remember { mutableStateOf("") }
               var confirmDelete by remember { mutableStateOf<ShopeeAccount?>(null) }
+              var showCookie by remember { mutableStateOf(false) }
+              var cName by remember { mutableStateOf("") }
+              var cText by remember { mutableStateOf("") }
+              var cErr by remember { mutableStateOf("") }
+              val clip = LocalClipboardManager.current
 
               ModalBottomSheet(onDismissRequest = onClose) {
                   Column(
@@ -529,6 +564,8 @@ jobs:
                               onClick = { vm.openShopeeSync(force = true); onClose() }) { Text("Lấy đơn tất cả TK") }
                       }
 
+                      OutlinedButton(onClick = { cName = ""; cText = ""; cErr = ""; showCookie = true }) { Text("Thêm bằng cookie (xuất từ máy tính)") }
+
                       HorizontalDivider(Modifier.padding(vertical = 6.dp))
                       Text("Đơn chưa có mã vận đơn (${vm.pending.size})", style = MaterialTheme.typography.titleMedium)
                       Text("Đơn mới mua thường 1–2 ngày sau mới có mã. App nhớ các đơn này và tự thử lại mỗi lần lấy đơn " +
@@ -549,6 +586,35 @@ jobs:
                   text = { OutlinedTextField(value = name, onValueChange = { name = it }, singleLine = true, placeholder = { Text("VD: Nick chính") }) },
                   confirmButton = { TextButton(onClick = { showName = false; vm.openShopeeAdd(name.trim()); onClose() }) { Text("Đăng nhập") } },
                   dismissButton = { TextButton(onClick = { showName = false }) { Text("Huỷ") } },
+              )
+              if (showCookie) AlertDialog(
+                  onDismissRequest = { showCookie = false },
+                  title = { Text("Thêm tài khoản bằng cookie") },
+                  text = {
+                      Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                          Text("Đăng nhập Shopee trên máy tính, dùng extension xuất cookie của shopee.vn (JSON hoặc chuỗi Cookie, phải gồm cookie SPC_EC / SPC_ST), copy rồi dán vào đây.",
+                              style = MaterialTheme.typography.bodySmall)
+                          OutlinedTextField(value = cName, onValueChange = { cName = it }, singleLine = true, label = { Text("Tên gợi nhớ") })
+                          OutlinedTextField(value = cText, onValueChange = { cText = it; cErr = "" },
+                              modifier = Modifier.fillMaxWidth().heightIn(min = 120.dp, max = 220.dp), maxLines = 8, label = { Text("Cookie") })
+                          TextButton(onClick = { clip.getText()?.text?.let { cText = it; cErr = "" } }) { Text("Dán từ clipboard") }
+                          if (cErr.isNotEmpty()) Text(cErr, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                      }
+                  },
+                  confirmButton = {
+                      TextButton(onClick = {
+                          val ck = Shopee.parseCookies(cText)
+                          if (ck == null) {
+                              cErr = "Không thấy cookie đăng nhập Shopee (SPC_EC / SPC_ST). Hãy xuất cookie khi đang đăng nhập, gồm cả cookie HttpOnly."
+                          } else {
+                              val acc = vm.addAccount(cName.trim(), ck)
+                              showCookie = false
+                              vm.openShopeeSyncOne(acc.id)
+                              onClose()
+                          }
+                      }) { Text("Thêm & lấy đơn") }
+                  },
+                  dismissButton = { TextButton(onClick = { showCookie = false }) { Text("Huỷ") } },
               )
               confirmDelete?.let { a ->
                   AlertDialog(
@@ -637,6 +703,40 @@ jobs:
                       cm.setCookie(SITE, "$it; Domain=.shopee.vn; Path=/; Secure; Max-Age=2592000")
                   }
                   cm.flush()
+              }
+
+              /** Đọc cookie xuất từ extension: JSON (Cookie-Editor...), cookies.txt (Netscape) hoặc chuỗi "a=b; c=d". null = không có cookie đăng nhập */
+              fun parseCookies(raw: String): String? {
+                  val t = raw.trim()
+                  val pairs = LinkedHashMap<String, String>()
+                  fun addIf(domain: String?, n: String?, v: String?) {
+                      if (n.isNullOrBlank() || v == null) return
+                      if (!domain.isNullOrBlank() && !domain.contains("shopee")) return
+                      pairs[n.trim()] = v.trim()
+                  }
+                  fun walk(o: Any?) {
+                      when (o) {
+                          is JSONArray -> for (i in 0 until o.length()) walk(o.opt(i))
+                          is JSONObject ->
+                              if (o.has("name") && o.has("value")) addIf(o.optString("domain"), o.optString("name"), o.optString("value"))
+                              else o.keys().forEach { k -> walk(o.opt(k)) }
+                      }
+                  }
+                  if (t.startsWith("[") || t.startsWith("{")) {
+                      runCatching { walk(JSONTokener(t).nextValue()) }
+                  } else if (t.lines().any { l -> l.count { it == '\t' } >= 6 }) {
+                      t.lines().forEach { l ->
+                          val f = l.split('\t')
+                          if (f.size >= 7 && !l.startsWith("#")) addIf(f[0], f[5], f[6])
+                      }
+                  } else {
+                      t.replace(Regex("^(?i)cookie:\\s*"), "").split(';').forEach { p ->
+                          val i = p.indexOf('=')
+                          if (i > 0) addIf(null, p.substring(0, i), p.substring(i + 1))
+                      }
+                  }
+                  if (pairs.keys.none { it == "SPC_EC" || it == "SPC_ST" }) return null
+                  return pairs.entries.joinToString("; ") { "${it.key}=${it.value}" }
               }
 
               fun jsString(v: String?): String = try {
@@ -851,7 +951,7 @@ jobs:
                           status = "Chưa có tài khoản nào. Đóng cửa sổ này, mở giỏ hàng và bấm “Thêm tài khoản”."
                           return@LaunchedEffect
                       }
-                      for (acc in vm.accounts.toList()) added += syncAccount(w, acc, session.force, alreadyOnList = false)
+                      for (acc in vm.accounts.filter { session.onlyId == null || it.id == session.onlyId }) added += syncAccount(w, acc, session.force, alreadyOnList = false)
                   }
                   onFinished(added, vm.pending.size)
                   } catch (e: kotlinx.coroutines.CancellationException) {
@@ -1171,6 +1271,19 @@ jobs:
                   },
               ) { pad ->
                   Column(Modifier.padding(pad).fillMaxSize()) {
+                      if (vm.clipCodes.isNotEmpty()) {
+                          Card(Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                              colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)) {
+                              Column(Modifier.padding(12.dp)) {
+                                  Text("Có ${vm.clipCodes.size} mã vận đơn trong clipboard", fontWeight = FontWeight.SemiBold)
+                                  Text(vm.clipCodes.joinToString(", "), style = MaterialTheme.typography.bodySmall, maxLines = 2)
+                                  Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                      Button(onClick = { vm.acceptClip() }) { Text("Thêm & tra") }
+                                      TextButton(onClick = { vm.dismissClip() }) { Text("Bỏ qua") }
+                                  }
+                              }
+                          }
+                      }
                       // bộ lọc theo trạng thái
                       Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 6.dp),
                           horizontalArrangement = Arrangement.spacedBy(8.dp)) {
