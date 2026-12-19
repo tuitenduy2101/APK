@@ -1,661 +1,152 @@
-name: Build Lich Tro Giang IPA
+name: Build Cham Cong IPA
 
 on:
   workflow_dispatch: {}
   push:
     paths:
       - ".github/workflows/trogiang.yml"
+      - ".github/workflows/chamcong.yml"
+      - "icon.*"
+      - "logo.*"
+      - "assets/*"
 
 jobs:
   build:
     runs-on: macos-15
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        continue-on-error: true
+
       - name: Write project files
         run: |
-          mkdir -p proj/$(dirname project.yml)
+          mkdir -p proj/ChamCong/Assets.xcassets/AppIcon.appiconset
+
           cat > proj/project.yml <<'CHECKDON_EOF'
-          name: TroGiang
+          name: ChamCong
           options:
             bundleIdPrefix: com.trogiang
             deploymentTarget:
               iOS: "16.0"
           targets:
-            TroGiang:
+            ChamCong:
               type: application
               platform: iOS
-              sources: [TroGiang]
+              sources: [ChamCong]
               info:
-                path: TroGiang/Info.plist
+                path: ChamCong/Info.plist
                 properties:
-                  CFBundleDisplayName: Lịch trợ giảng Tiếng Anh
+                  CFBundleDisplayName: Chấm Công
                   UILaunchScreen: {}
                   UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
                   UIFileSharingEnabled: true
                   LSSupportsOpeningDocumentsInPlace: true
+                  NSPhotoLibraryAddUsageDescription: "Ứng dụng cần quyền lưu ảnh bảng lương và lịch dạy vào Thư viện ảnh."
               settings:
                 base:
                   PRODUCT_BUNDLE_IDENTIFIER: com.trogiang.lichtrogiang
-                  MARKETING_VERSION: "1.0"
-                  CURRENT_PROJECT_VERSION: "1"
+                  MARKETING_VERSION: "2.0"
+                  CURRENT_PROJECT_VERSION: "2"
                   SWIFT_VERSION: "5.0"
                   TARGETED_DEVICE_FAMILY: "1"
+                  ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
           CHECKDON_EOF
-          mkdir -p proj/$(dirname TroGiang/App.swift)
-          cat > proj/TroGiang/App.swift <<'CHECKDON_EOF'
+
+          cat > proj/ChamCong/Assets.xcassets/Contents.json <<'CHECKDON_EOF'
+          {
+            "info" : {
+              "author" : "xcode",
+              "version" : 1
+            }
+          }
+          CHECKDON_EOF
+
+          cat > proj/ChamCong/Assets.xcassets/AppIcon.appiconset/Contents.json <<'CHECKDON_EOF'
+          {
+            "images" : [
+              {
+                "filename" : "AppIcon.png",
+                "idiom" : "universal",
+                "platform" : "ios",
+                "size" : "1024x1024"
+              }
+            ],
+            "info" : {
+              "author" : "xcode",
+              "version" : 1
+            }
+          }
+          CHECKDON_EOF
+
+          cat > proj/ChamCong/App.swift <<'CHECKDON_EOF'
           import SwiftUI
 
           enum Theme {
-              static let blue = Color(red: 0.06, green: 0.36, blue: 0.86)
-              static let blueLight = Color(red: 0.30, green: 0.60, blue: 1.0)
+              static let ocean = Color(red: 0.05, green: 0.54, blue: 0.80)        // #0D8ACC
+              static let oceanBright = Color(red: 0.09, green: 0.68, blue: 0.93)  // #17ADED
+              static let oceanDeep = Color(red: 0.07, green: 0.36, blue: 0.52)    // #125C85
+              static let oceanSoft = Color(red: 0.87, green: 0.95, blue: 0.99)    // #DEF2FC
+              static let oceanBg = Color(red: 0.94, green: 0.98, blue: 1.00)      // #F0FAFF
+              static let oceanBorder = Color(red: 0.78, green: 0.90, blue: 0.97)  // #C7E6F7
+              static let tealAccent = Color(red: 0.05, green: 0.62, blue: 0.68)   // #0D9EAD
           }
 
           @main
-          struct LichTroGiangApp: App {
+          struct ChamCongApp: App {
               @StateObject private var store = Store()
               var body: some Scene {
                   WindowGroup {
                       RootView()
                           .environmentObject(store)
-                          .tint(Theme.blue)
+                          .tint(Theme.ocean)
                   }
               }
           }
           CHECKDON_EOF
-          mkdir -p proj/$(dirname TroGiang/Models.swift)
-          cat > proj/TroGiang/Models.swift <<'CHECKDON_EOF'
-          import Foundation
 
-          struct Shift: Identifiable, Codable, Equatable {
-              var id = UUID()
-              var date: Date                 // đầu ngày
-              var timeNote: String = ""      // ví dụ "6-7h30"
-              var rate: Int                  // lương của buổi này (đ)
-              var attended = false
-              var checkedAt: Date? = nil     // lúc bấm điểm danh
-              var note: String = ""
-          }
-
-          struct MonthSummary: Identifiable {
-              let id: Date                   // ngày đầu tháng
-              let shifts: [Shift]
-              var done: Int { shifts.filter { $0.attended }.count }
-              var total: Int { shifts.count }
-              var pay: Int { shifts.filter { $0.attended }.reduce(0) { $0 + $1.rate } }
-              var expected: Int { shifts.reduce(0) { $0 + $1.rate } }
-          }
-
-          enum Fmt {
-              static let cal: Calendar = {
-                  var c = Calendar(identifier: .gregorian)
-                  c.locale = Locale(identifier: "vi_VN")
-                  c.timeZone = .current
-                  c.firstWeekday = 2
-                  return c
-              }()
-
-              /// T2..T7, CN
-              static func weekday(_ d: Date) -> String {
-                  let w = cal.component(.weekday, from: d)
-                  return w == 1 ? "CN" : "T\(w)"
-              }
-              static func dayMonth(_ d: Date) -> String {
-                  "\(cal.component(.day, from: d))/\(cal.component(.month, from: d))"
-              }
-              static func title(_ d: Date) -> String { "\(weekday(d)) \(dayMonth(d))" }
-              static func monthKey(_ d: Date) -> Date {
-                  cal.date(from: cal.dateComponents([.year, .month], from: d))!
-              }
-              static func monthTitle(_ d: Date) -> String {
-                  "Tháng \(cal.component(.month, from: d))/\(cal.component(.year, from: d))"
-              }
-              static func clock(_ d: Date) -> String {
-                  let f = DateFormatter(); f.dateFormat = "HH:mm"; return f.string(from: d)
-              }
-              static func clockSec(_ d: Date) -> String {
-                  let f = DateFormatter(); f.dateFormat = "HH:mm:ss"; return f.string(from: d)
-              }
-              private static let nf: NumberFormatter = {
-                  let f = NumberFormatter()
-                  f.numberStyle = .decimal
-                  f.groupingSeparator = "."
-                  f.usesGroupingSeparator = true
-                  f.maximumFractionDigits = 0
-                  return f
-              }()
-              static func vnd(_ n: Int) -> String {
-                  (nf.string(from: NSNumber(value: n)) ?? "\(n)") + "đ"
-              }
-          }
-          CHECKDON_EOF
-          mkdir -p proj/$(dirname TroGiang/Store.swift)
-          cat > proj/TroGiang/Store.swift <<'CHECKDON_EOF'
+          cat > proj/ChamCong/Models.swift <<'CHECKDON_EOF'
           import Foundation
           import SwiftUI
 
-          private struct Payload: Codable {
-              var version = 1
-              var savedAt: Date
-              var shifts: [Shift]
-          }
+          enum Subject: String, CaseIterable, Codable, Identifiable {
+              case tiengAnh = "Tiếng Anh"
+              case troGiang = "Trợ giảng"
 
-          @MainActor
-          final class Store: ObservableObject {
-              /// Mỗi lần thay đổi (điểm danh, sửa, xoá, thêm...) là tự động lưu xuống file ngay
-              @Published var shifts: [Shift] = [] {
-                  didSet { if loaded { save() } }
-              }
-              /// Lương mặc định cho buổi mới
-              @Published var defaultRate: Int {
-                  didSet { UserDefaults.standard.set(defaultRate, forKey: "defaultRate") }
-              }
-              @Published var lastSaved: Date?
+              var id: String { rawValue }
 
-              private var loaded = false
-              private let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-              private var url: URL { dir.appendingPathComponent("lich_tro_giang.json") }
-              private var bakURL: URL { dir.appendingPathComponent("lich_tro_giang.bak.json") }
-
-              init() {
-                  let r = UserDefaults.standard.integer(forKey: "defaultRate")
-                  defaultRate = r > 0 ? r : 180_000
-                  load()
-              }
-
-              // MARK: Tổng hợp
-              var attendedCount: Int { shifts.filter { $0.attended }.count }
-              var pendingCount: Int { shifts.count - attendedCount }
-              var totalPay: Int { shifts.filter { $0.attended }.reduce(0) { $0 + $1.rate } }
-              var expectedPay: Int { shifts.reduce(0) { $0 + $1.rate } }
-              var todayShift: Shift? { shifts.first { Fmt.cal.isDateInToday($0.date) } }
-
-              func months() -> [MonthSummary] {
-                  let groups = Dictionary(grouping: shifts) { Fmt.monthKey($0.date) }
-                  return groups
-                      .map { MonthSummary(id: $0.key, shifts: $0.value.sorted { $0.date < $1.date }) }
-                      .sorted { $0.id > $1.id }
-              }
-
-              // MARK: Thao tác
-              func toggle(_ id: UUID) {
-                  guard let i = shifts.firstIndex(where: { $0.id == id }) else { return }
-                  shifts[i].attended.toggle()
-                  shifts[i].checkedAt = shifts[i].attended ? Date() : nil
-              }
-
-              func checkInToday() {
-                  let c = Fmt.cal
-                  if let i = shifts.firstIndex(where: { c.isDateInToday($0.date) }) {
-                      if !shifts[i].attended { shifts[i].attended = true; shifts[i].checkedAt = Date() }
-                  } else {
-                      var new = shifts
-                      new.append(Shift(date: c.startOfDay(for: Date()), rate: defaultRate, attended: true, checkedAt: Date()))
-                      shifts = new.sorted { $0.date < $1.date }
+              var icon: String {
+                  switch self {
+                  case .tiengAnh: return "book.closed.fill"
+                  case .troGiang: return "person.2.fill"
                   }
               }
 
-              func upsert(_ s: Shift) {
-                  var new = shifts
-                  if let i = new.firstIndex(where: { $0.id == s.id }) { new[i] = s } else { new.append(s) }
-                  shifts = new.sorted { $0.date < $1.date }
-              }
-
-              func delete(_ id: UUID) { shifts.removeAll { $0.id == id } }
-
-              /// Tạo lịch tự động theo các thứ trong tuần (Calendar weekday: 1=CN, 2=T2 ... 7=T7). Trả về số buổi mới
-              func generate(weekdays: Set<Int>, from: Date, to: Date, timeNote: String, rate: Int) -> Int {
-                  let c = Fmt.cal
-                  var day = c.startOfDay(for: from)
-                  let end = c.startOfDay(for: to)
-                  var new = shifts
-                  var added = 0
-                  var guardCount = 0
-                  while day <= end && guardCount < 800 {
-                      let exists = new.contains { c.isDate($0.date, inSameDayAs: day) }
-                      if weekdays.contains(c.component(.weekday, from: day)) && !exists {
-                          new.append(Shift(date: day, timeNote: timeNote, rate: rate))
-                          added += 1
-                      }
-                      day = c.date(byAdding: .day, value: 1, to: day)!
-                      guardCount += 1
-                  }
-                  if added > 0 { shifts = new.sorted { $0.date < $1.date } }
-                  return added
-              }
-
-              var csvText: String {
-                  let f = DateFormatter(); f.dateFormat = "dd/MM/yyyy"
-                  var out = "Ngày,Thứ,Giờ,Điểm danh,Lương,Ghi chú\n"
-                  for s in shifts.sorted(by: { $0.date < $1.date }) {
-                      let mark = s.attended ? "x" : ""
-                      let pay = s.attended ? s.rate : 0
-                      let note = s.note.replacingOccurrences(of: ",", with: " ")
-                      out += "\(f.string(from: s.date)),\(Fmt.weekday(s.date)),\(s.timeNote),\(mark),\(pay),\(note)\n"
-                  }
-                  out += "Tổng,,,\(attendedCount),\(totalPay),\n"
-                  return out
-              }
-
-              // MARK: Lưu / đọc
-              private func save() {
-                  let enc = JSONEncoder()
-                  enc.dateEncodingStrategy = .iso8601
-                  enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-                  let p = Payload(savedAt: Date(), shifts: shifts)
-                  guard let data = try? enc.encode(p) else { return }
-                  let fm = FileManager.default
-                  // giữ bản trước đó làm bản sao lưu
-                  if fm.fileExists(atPath: url.path) {
-                      try? fm.removeItem(at: bakURL)
-                      try? fm.copyItem(at: url, to: bakURL)
-                  }
-                  try? data.write(to: url, options: .atomic)
-                  lastSaved = p.savedAt
-              }
-
-              private func load() {
-                  let dec = JSONDecoder()
-                  dec.dateDecodingStrategy = .iso8601
-                  for u in [url, bakURL] {
-                      if let d = try? Data(contentsOf: u), let p = try? dec.decode(Payload.self, from: d) {
-                          shifts = p.shifts
-                          lastSaved = p.savedAt
-                          loaded = true
-                          return
-                      }
-                  }
-                  shifts = Store.seed()      // lần đầu: nạp lịch theo ảnh ghi chú của bạn
-                  loaded = true
-                  save()
-              }
-
-              private static func seed() -> [Shift] {
-                  let c = Fmt.cal
-                  let done: Set<Int> = [3, 5, 10, 12, 17]
-                  return [3, 5, 10, 12, 17, 19, 24, 26, 31].map { day in
-                      Shift(date: c.date(from: DateComponents(year: 2026, month: 12, day: day))!,
-                            timeNote: (day == 3 || day == 5) ? "6-7h30" : "",
-                            rate: 180_000,
-                            attended: done.contains(day))
+              var defaultSeedRate: Int {
+                  switch self {
+                  case .tiengAnh: return 100_000
+                  case .troGiang: return 180_000
                   }
               }
-          }
-          CHECKDON_EOF
-          mkdir -p proj/$(dirname TroGiang/Views.swift)
-          cat > proj/TroGiang/Views.swift <<'CHECKDON_EOF'
-          import SwiftUI
-          import UIKit
 
-          private func tap() { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
-
-          struct RootView: View {
-              var body: some View {
-                  TabView {
-                      AttendanceView()
-                          .tabItem { Label("Điểm danh", systemImage: "checkmark.circle") }
-                      SummaryView()
-                          .tabItem { Label("Tổng kết", systemImage: "chart.bar.fill") }
+              var accentColor: Color {
+                  switch self {
+                  case .tiengAnh: return Theme.tealAccent
+                  case .troGiang: return Theme.ocean
                   }
               }
           }
 
-          // MARK: - Điểm danh
+          enum SubjectFilter: Equatable, Hashable {
+              case all
+              case subject(Subject)
 
-          struct AttendanceView: View {
-              @EnvironmentObject var store: Store
-              @State private var editing: Shift?
-              @State private var showAdd = false
-              @State private var showAuto = false
-
-              var body: some View {
-                  NavigationStack {
-                      List {
-                          HeaderCard()
-                              .listRowInsets(EdgeInsets())
-                              .listRowBackground(Color.clear)
-
-                          todaySection
-
-                          ForEach(store.months()) { m in
-                              Section {
-                                  ForEach(m.shifts) { s in
-                                      ShiftRow(shift: s,
-                                               onToggle: { tap(); store.toggle(s.id) },
-                                               onEdit: { editing = s })
-                                          .listRowBackground(
-                                              Fmt.cal.isDateInToday(s.date)
-                                              ? Theme.blue.opacity(0.12)
-                                              : Color(.secondarySystemGroupedBackground))
-                                  }
-                                  .onDelete { offsets in
-                                      let ids = offsets.map { m.shifts[$0].id }
-                                      ids.forEach { store.delete($0) }
-                                  }
-                              } header: {
-                                  HStack {
-                                      Text(Fmt.monthTitle(m.id))
-                                      Spacer()
-                                      Text("\(m.done)/\(m.total) buổi · \(Fmt.vnd(m.pay))")
-                                  }
-                              }
-                          }
-                      }
-                      .listStyle(.insetGrouped)
-                      .navigationTitle("Lịch trợ giảng Tiếng Anh")
-                      .navigationBarTitleDisplayMode(.inline)
-                      .toolbar {
-                          ToolbarItem(placement: .navigationBarTrailing) {
-                              Menu {
-                                  Button { showAdd = true } label: { Label("Thêm buổi", systemImage: "plus") }
-                                  Button { showAuto = true } label: { Label("Tạo lịch tự động", systemImage: "calendar.badge.plus") }
-                              } label: {
-                                  Image(systemName: "plus.circle.fill")
-                              }
-                          }
-                      }
-                      .sheet(item: $editing) { s in
-                          ShiftEditor(shift: s, isNew: false)
-                      }
-                      .sheet(isPresented: $showAdd) {
-                          ShiftEditor(shift: Shift(date: Date(), rate: store.defaultRate), isNew: true)
-                      }
-                      .sheet(isPresented: $showAuto) { AutoSheet() }
+              var title: String {
+                  switch self {
+                  case .all: return "Tất cả môn"
+                  case .subject(let s): return s.rawValue
                   }
               }
 
-              @ViewBuilder private var todaySection: some View {
-                  if let t = store.todayShift, t.attended {
-                      Label("Hôm nay đã điểm danh" + (t.checkedAt.map { " lúc \(Fmt.clock($0))" } ?? ""),
-                            systemImage: "checkmark.seal.fill")
-                          .foregroundStyle(Theme.blue)
-                          .listRowBackground(Theme.blue.opacity(0.10))
-                  } else {
-                      Button {
-                          tap(); store.checkInToday()
-                      } label: {
-                          Label(store.todayShift == nil ? "Điểm danh hôm nay (thêm ca mới)" : "Điểm danh hôm nay",
-                                systemImage: "checkmark.circle.fill")
-                              .font(.headline)
-                              .frame(maxWidth: .infinity)
-                      }
-                      .buttonStyle(.borderedProminent)
-                      .listRowBackground(Color.clear)
-                  }
-              }
-          }
-
-          struct HeaderCard: View {
-              @EnvironmentObject var store: Store
-              var body: some View {
-                  VStack(alignment: .leading, spacing: 8) {
-                      Text("Lương đã tích luỹ")
-                          .font(.subheadline)
-                          .foregroundStyle(.white.opacity(0.85))
-                      Text(Fmt.vnd(store.totalPay))
-                          .font(.system(size: 34, weight: .bold, design: .rounded))
-                          .foregroundStyle(.white)
-                      ProgressView(value: Double(store.attendedCount), total: Double(max(store.shifts.count, 1)))
-                          .tint(.white)
-                      HStack {
-                          Label("\(store.attendedCount) buổi đã đi", systemImage: "checkmark.circle.fill")
-                          Spacer()
-                          Text("Còn \(store.pendingCount) buổi")
-                      }
-                      .font(.footnote)
-                      .foregroundStyle(.white.opacity(0.9))
-                  }
-                  .padding(16)
-                  .background(
-                      LinearGradient(colors: [Theme.blue, Theme.blueLight], startPoint: .topLeading, endPoint: .bottomTrailing),
-                      in: RoundedRectangle(cornerRadius: 20))
-              }
-          }
-
-          struct ShiftRow: View {
-              let shift: Shift
-              let onToggle: () -> Void
-              let onEdit: () -> Void
-
-              var body: some View {
-                  HStack(spacing: 12) {
-                      Button(action: onToggle) {
-                          Image(systemName: shift.attended ? "checkmark.circle.fill" : "circle")
-                              .font(.title2)
-                              .foregroundStyle(shift.attended ? Theme.blue : Color.secondary)
-                      }
-                      .buttonStyle(.plain)
-
-                      HStack {
-                          VStack(alignment: .leading, spacing: 2) {
-                              Text(Fmt.title(shift.date) + (shift.timeNote.isEmpty ? "" : " (\(shift.timeNote))"))
-                              if shift.attended, let c = shift.checkedAt {
-                                  Text("Điểm danh lúc \(Fmt.clock(c))").font(.caption).foregroundStyle(.secondary)
-                              }
-                              if !shift.note.isEmpty {
-                                  Text(shift.note).font(.caption).foregroundStyle(.secondary)
-                              }
-                          }
-                          Spacer()
-                          Text(Fmt.vnd(shift.rate))
-                              .font(.footnote)
-                              .foregroundStyle(shift.attended ? Theme.blue : Color.secondary)
-                      }
-                      .contentShape(Rectangle())
-                      .onTapGesture(perform: onEdit)
-                  }
-              }
-          }
-
-          // MARK: - Thêm / sửa 1 buổi
-
-          struct ShiftEditor: View {
-              @EnvironmentObject var store: Store
-              @Environment(\.dismiss) private var dismiss
-              @State private var shift: Shift
-              @State private var rateText: String
-              let isNew: Bool
-
-              init(shift: Shift, isNew: Bool) {
-                  _shift = State(initialValue: shift)
-                  _rateText = State(initialValue: String(shift.rate))
-                  self.isNew = isNew
-              }
-
-              var body: some View {
-                  NavigationStack {
-                      Form {
-                          DatePicker("Ngày", selection: $shift.date, displayedComponents: .date)
-                          TextField("Giờ dạy (VD: 6-7h30)", text: $shift.timeNote)
-                          HStack {
-                              Text("Lương buổi này")
-                              TextField("180000", text: $rateText)
-                                  .keyboardType(.numberPad)
-                                  .multilineTextAlignment(.trailing)
-                              Text("đ")
-                          }
-                          Toggle("Đã điểm danh", isOn: $shift.attended)
-                          TextField("Ghi chú", text: $shift.note)
-                          if !isNew {
-                              Button("Xoá buổi này", role: .destructive) {
-                                  store.delete(shift.id); dismiss()
-                              }
-                          }
-                      }
-                      .navigationTitle(isNew ? "Thêm buổi" : "Sửa buổi")
-                      .navigationBarTitleDisplayMode(.inline)
-                      .toolbar {
-                          ToolbarItem(placement: .cancellationAction) { Button("Huỷ") { dismiss() } }
-                          ToolbarItem(placement: .confirmationAction) {
-                              Button("Lưu") {
-                                  var s = shift
-                                  s.date = Fmt.cal.startOfDay(for: s.date)
-                                  if let n = Int(rateText.filter { $0.isNumber }) { s.rate = n }
-                                  if s.attended && s.checkedAt == nil { s.checkedAt = Date() }
-                                  if !s.attended { s.checkedAt = nil }
-                                  store.upsert(s)
-                                  dismiss()
-                              }
-                          }
-                      }
-                  }
-              }
-          }
-
-          // MARK: - Tạo lịch tự động
-
-          struct AutoSheet: View {
-              @EnvironmentObject var store: Store
-              @Environment(\.dismiss) private var dismiss
-              @State private var days: Set<Int> = [5, 7]          // T5 và T7
-              @State private var from = Date()
-              @State private var to = Calendar.current.date(byAdding: .month, value: 1, to: Date()) ?? Date()
-              @State private var timeNote = ""
-              @State private var rateText = ""
-
-              var body: some View {
-                  NavigationStack {
-                      Form {
-                          Section("Các thứ trong tuần") {
-                              HStack(spacing: 6) {
-                                  ForEach([2, 3, 4, 5, 6, 7, 1], id: \.self) { d in
-                                      Button {
-                                          if days.contains(d) { days.remove(d) } else { days.insert(d) }
-                                      } label: {
-                                          Text(d == 1 ? "CN" : "T\(d)")
-                                              .font(.footnote.bold())
-                                              .frame(maxWidth: .infinity)
-                                              .padding(.vertical, 8)
-                                              .background(days.contains(d) ? Theme.blue : Color(.systemGray5),
-                                                          in: RoundedRectangle(cornerRadius: 8))
-                                              .foregroundStyle(days.contains(d) ? Color.white : Color.primary)
-                                      }
-                                      .buttonStyle(.plain)
-                                  }
-                              }
-                          }
-                          Section("Khoảng ngày") {
-                              DatePicker("Từ ngày", selection: $from, displayedComponents: .date)
-                              DatePicker("Đến ngày", selection: $to, displayedComponents: .date)
-                          }
-                          Section("Thông tin mỗi buổi") {
-                              TextField("Giờ dạy (không bắt buộc)", text: $timeNote)
-                              HStack {
-                                  Text("Lương")
-                                  TextField("180000", text: $rateText)
-                                      .keyboardType(.numberPad)
-                                      .multilineTextAlignment(.trailing)
-                                  Text("đ")
-                              }
-                          }
-                          Text("Những ngày đã có buổi trong lịch sẽ được bỏ qua.")
-                              .font(.footnote).foregroundStyle(.secondary)
-                      }
-                      .navigationTitle("Tạo lịch tự động")
-                      .navigationBarTitleDisplayMode(.inline)
-                      .onAppear { if rateText.isEmpty { rateText = String(store.defaultRate) } }
-                      .toolbar {
-                          ToolbarItem(placement: .cancellationAction) { Button("Huỷ") { dismiss() } }
-                          ToolbarItem(placement: .confirmationAction) {
-                              Button("Tạo") {
-                                  let rate = Int(rateText.filter { $0.isNumber }) ?? store.defaultRate
-                                  _ = store.generate(weekdays: days, from: from, to: to, timeNote: timeNote, rate: rate)
-                                  dismiss()
-                              }
-                              .disabled(days.isEmpty)
-                          }
-                      }
-                  }
-              }
-          }
-
-          // MARK: - Tổng kết
-
-          struct SummaryView: View {
-              @EnvironmentObject var store: Store
-              @State private var rateText = ""
-
-              var body: some View {
-                  NavigationStack {
-                      List {
-                          Section {
-                              row("Số buổi đã đi", "\(store.attendedCount)/\(store.shifts.count)")
-                              row("Lương đã tích luỹ", Fmt.vnd(store.totalPay), highlight: true)
-                              row("Dự kiến cả lịch", Fmt.vnd(store.expectedPay))
-                          }
-
-                          Section("Theo tháng") {
-                              ForEach(store.months()) { m in
-                                  HStack {
-                                      VStack(alignment: .leading, spacing: 2) {
-                                          Text(Fmt.monthTitle(m.id)).font(.headline)
-                                          Text("\(m.done)/\(m.total) buổi").font(.footnote).foregroundStyle(.secondary)
-                                      }
-                                      Spacer()
-                                      VStack(alignment: .trailing, spacing: 2) {
-                                          Text(Fmt.vnd(m.pay)).bold().foregroundStyle(Theme.blue)
-                                          Text("dự kiến \(Fmt.vnd(m.expected))").font(.caption2).foregroundStyle(.secondary)
-                                      }
-                                  }
-                              }
-                          }
-
-                          Section {
-                              HStack {
-                                  TextField("180000", text: $rateText)
-                                      .keyboardType(.numberPad)
-                                  Text("đ / buổi").foregroundStyle(.secondary)
-                              }
-                          } header: {
-                              Text("Lương mặc định cho buổi mới")
-                          } footer: {
-                              Text("Đổi mức này không làm thay đổi lương của các buổi đã có (mỗi buổi lưu mức lương riêng, sửa được trong từng buổi).")
-                          }
-
-                          Section {
-                              ShareLink(item: store.csvText, preview: SharePreview("Bảng chấm công")) {
-                                  Label("Xuất bảng chấm công (CSV)", systemImage: "square.and.arrow.up")
-                              }
-                          } footer: {
-                              if let t = store.lastSaved {
-                                  Text("Dữ liệu tự lưu sau mỗi thay đổi. Lần lưu gần nhất: \(Fmt.clockSec(t)). File nằm trong ứng dụng Tệp > Trên iPhone > Lịch trợ giảng Tiếng Anh.")
-                              }
-                          }
-                      }
-                      .navigationTitle("Tổng kết")
-                      .onAppear { rateText = String(store.defaultRate) }
-                      .onChange(of: rateText) { v in
-                          if let n = Int(v.filter { $0.isNumber }), n > 0 { store.defaultRate = n }
-                      }
-                  }
-              }
-
-              private func row(_ title: String, _ value: String, highlight: Bool = false) -> some View {
-                  HStack {
-                      Text(title)
-                      Spacer()
-                      Text(value).bold().foregroundStyle(highlight ? Theme.blue : Color.primary)
-                  }
-              }
-          }
-          CHECKDON_EOF
-      - name: Install XcodeGen
-        run: brew install xcodegen
-      - name: Generate Xcode project
-        working-directory: proj
-        run: xcodegen generate
-      - name: Build (unsigned)
-        working-directory: proj
-        run: |
-          xcodebuild -project TroGiang.xcodeproj -scheme TroGiang \
-            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
-            -derivedDataPath build \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
-      - name: Package IPA
-        working-directory: proj
-        run: |
-          mkdir -p Payload
-          cp -R build/Build/Products/Release-iphoneos/TroGiang.app Payload/
-          zip -qr LichTroGiang.ipa Payload
-      - uses: actions/upload-artifact@v4
-        with:
-          name: LichTroGiang-ipa
-          path: proj/LichTroGiang.ipa
+              var storageKey: String {
+                  switch self {
+                  case .all: return "ALL"
