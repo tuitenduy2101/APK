@@ -5,19 +5,12 @@ on:
   push:
     paths:
       - ".github/workflows/trogiang.yml"
-      - ".github/workflows/chamcong.yml"
-      - "icon.*"
-      - "logo.*"
-      - "assets/*"
+      - ".github/workflows/*.yml"
 
 jobs:
   build:
     runs-on: macos-15
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        continue-on-error: true
-
       - name: Write project files
         run: |
           mkdir -p proj/ChamCong/Assets.xcassets/AppIcon.appiconset
@@ -45,8 +38,8 @@ jobs:
               settings:
                 base:
                   PRODUCT_BUNDLE_IDENTIFIER: com.trogiang.lichtrogiang
-                  MARKETING_VERSION: "2.0"
-                  CURRENT_PROJECT_VERSION: "2"
+                  MARKETING_VERSION: "2.1"
+                  CURRENT_PROJECT_VERSION: "3"
                   SWIFT_VERSION: "5.0"
                   TARGETED_DEVICE_FAMILY: "1"
                   ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
@@ -123,8 +116,8 @@ jobs:
 
               var defaultSeedRate: Int {
                   switch self {
-                  case .tiengAnh: return 100_000
-                  case .troGiang: return 180_000
+                  case .tiengAnh: return 180_000
+                  case .troGiang: return 100_000
                   }
               }
 
@@ -150,3 +143,2700 @@ jobs:
               var storageKey: String {
                   switch self {
                   case .all: return "ALL"
+                  case .subject(let s): return s.rawValue
+                  }
+              }
+
+              static func fromStorageKey(_ key: String?) -> SubjectFilter {
+                  guard let key = key else { return .subject(.tiengAnh) }
+                  if key == "ALL" { return .all }
+                  if let s = Subject(rawValue: key) { return .subject(s) }
+                  return .subject(.tiengAnh)
+              }
+          }
+
+          enum StatusFilter: String, CaseIterable, Identifiable {
+              case all = "Tất cả"
+              case attended = "Đã dạy"
+              case pending = "Chưa dạy"
+              var id: String { rawValue }
+          }
+
+          struct Shift: Identifiable, Codable, Equatable {
+              var id = UUID()
+              var subject: Subject = .tiengAnh
+              var date: Date                 // đầu ngày
+              var timeNote: String = ""      // ví dụ "6-7h30" hoặc "8-10h30 + 3-5"
+              var sessions: Int = 1          // số ca dạy (1 ca, 2 ca, 3 ca, 4 ca...)
+              var rate: Int                  // đơn giá 1 ca (đ)
+              var attended: Bool = false
+              var checkedAt: Date? = nil
+              var note: String = ""
+
+              var effectiveSessions: Int { max(sessions, 1) }
+              var totalAmount: Int { effectiveSessions * rate }
+
+              enum CodingKeys: String, CodingKey {
+                  case id, subject, date, timeNote, sessions, rate, attended, checkedAt, note
+              }
+
+              init(
+                  id: UUID = UUID(),
+                  subject: Subject = .tiengAnh,
+                  date: Date,
+                  timeNote: String = "",
+                  sessions: Int = 1,
+                  rate: Int,
+                  attended: Bool = false,
+                  checkedAt: Date? = nil,
+                  note: String = ""
+              ) {
+                  self.id = id
+                  self.subject = subject
+                  self.date = date
+                  self.timeNote = timeNote
+                  self.sessions = max(sessions, 1)
+                  self.rate = rate
+                  self.attended = attended
+                  self.checkedAt = checkedAt
+                  self.note = note
+              }
+
+              init(from decoder: Decoder) throws {
+                  let c = try decoder.container(keyedBy: CodingKeys.self)
+                  id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+                  subject = try c.decodeIfPresent(Subject.self, forKey: .subject) ?? .tiengAnh
+                  date = try c.decode(Date.self, forKey: .date)
+                  timeNote = try c.decodeIfPresent(String.self, forKey: .timeNote) ?? ""
+                  sessions = max(try c.decodeIfPresent(Int.self, forKey: .sessions) ?? 1, 1)
+                  rate = try c.decode(Int.self, forKey: .rate)
+                  attended = try c.decodeIfPresent(Bool.self, forKey: .attended) ?? false
+                  checkedAt = try c.decodeIfPresent(Date.self, forKey: .checkedAt)
+                  note = try c.decodeIfPresent(String.self, forKey: .note) ?? ""
+              }
+          }
+
+          struct MonthSummary: Identifiable {
+              let id: Date                   // ngày đầu tháng
+              let shifts: [Shift]
+
+              var doneShifts: Int { shifts.filter { $0.attended }.count }
+              var totalShifts: Int { shifts.count }
+              var doneSessions: Int { shifts.filter { $0.attended }.reduce(0) { $0 + $1.effectiveSessions } }
+              var totalSessions: Int { shifts.reduce(0) { $0 + $1.effectiveSessions } }
+              var pay: Int { shifts.filter { $0.attended }.reduce(0) { $0 + $1.totalAmount } }
+              var expected: Int { shifts.reduce(0) { $0 + $1.totalAmount } }
+          }
+
+          struct ExportRequest: Identifiable {
+              let id = UUID()
+              let month: Date
+              let filter: SubjectFilter
+          }
+
+          enum Fmt {
+              static let cal: Calendar = {
+                  var c = Calendar(identifier: .gregorian)
+                  c.locale = Locale(identifier: "vi_VN")
+                  c.timeZone = .current
+                  c.firstWeekday = 2
+                  return c
+              }()
+
+              /// T2..T7, CN
+              static func weekday(_ d: Date) -> String {
+                  let w = cal.component(.weekday, from: d)
+                  return w == 1 ? "CN" : "T\(w)"
+              }
+
+              static func dayMonth(_ d: Date) -> String {
+                  let day = cal.component(.day, from: d)
+                  let month = cal.component(.month, from: d)
+                  return String(format: "%02d/%02d", day, month)
+              }
+
+              static func title(_ d: Date) -> String { "\(weekday(d)) \(dayMonth(d))" }
+
+              static func fullDate(_ d: Date) -> String {
+                  let day = cal.component(.day, from: d)
+                  let month = cal.component(.month, from: d)
+                  let year = cal.component(.year, from: d)
+                  return "ngày \(day) thg \(month), \(year)"
+              }
+
+              static func monthKey(_ d: Date) -> Date {
+                  cal.date(from: cal.dateComponents([.year, .month], from: d))!
+              }
+
+              static func monthTitle(_ d: Date) -> String {
+                  "Tháng \(cal.component(.month, from: d))/\(cal.component(.year, from: d))"
+              }
+
+              static func monthShort(_ d: Date) -> String {
+                  "Tháng \(cal.component(.month, from: d))"
+              }
+
+              static func clock(_ d: Date) -> String {
+                  let f = DateFormatter(); f.dateFormat = "HH:mm"; return f.string(from: d)
+              }
+
+              static func clockSec(_ d: Date) -> String {
+                  let f = DateFormatter(); f.dateFormat = "HH:mm:ss"; return f.string(from: d)
+              }
+
+              static func exportStamp(_ d: Date) -> String {
+                  let f = DateFormatter(); f.dateFormat = "HH:mm dd/MM/yyyy"; return f.string(from: d)
+              }
+
+              private static let nf: NumberFormatter = {
+                  let f = NumberFormatter()
+                  f.numberStyle = .decimal
+                  f.groupingSeparator = "."
+                  f.usesGroupingSeparator = true
+                  f.maximumFractionDigits = 0
+                  return f
+              }()
+
+              static func vnd(_ n: Int) -> String {
+                  (nf.string(from: NSNumber(value: n)) ?? "\(n)") + "đ"
+              }
+
+              static func shortK(_ n: Int) -> String {
+                  if n >= 1000 && n % 1000 == 0 {
+                      return "\(n / 1000)k"
+                  }
+                  return vnd(n)
+              }
+          }
+          CHECKDON_EOF
+
+          cat > proj/ChamCong/Store.swift <<'CHECKDON_EOF'
+          import Foundation
+          import SwiftUI
+
+          private struct Payload: Codable {
+              var version = 2
+              var savedAt: Date
+              var shifts: [Shift]
+          }
+
+          @MainActor
+          final class Store: ObservableObject {
+              @Published var shifts: [Shift] = [] {
+                  didSet { if loaded { save() } }
+              }
+
+              @Published var selectedFilter: SubjectFilter = .subject(.tiengAnh) {
+                  didSet {
+                      UserDefaults.standard.set(selectedFilter.storageKey, forKey: "selectedSubjectFilter")
+                  }
+              }
+
+              @Published var rateTiengAnh: Int {
+                  didSet { UserDefaults.standard.set(rateTiengAnh, forKey: "defaultRate_v3_tiengAnh") }
+              }
+
+              @Published var rateTroGiang: Int {
+                  didSet { UserDefaults.standard.set(rateTroGiang, forKey: "defaultRate_v3_troGiang") }
+              }
+
+              @Published var lastSaved: Date?
+
+              private var loaded = false
+              private let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+              private var url: URL { dir.appendingPathComponent("cham_cong.json") }
+              private var bakURL: URL { dir.appendingPathComponent("cham_cong.bak.json") }
+              private var legacyURL: URL { dir.appendingPathComponent("lich_tro_giang.json") }
+
+              init() {
+                  let rTA = UserDefaults.standard.integer(forKey: "defaultRate_v3_tiengAnh")
+                  let legacyRate = UserDefaults.standard.integer(forKey: "defaultRate")
+                  rateTiengAnh = rTA > 0 ? rTA : (legacyRate > 0 ? legacyRate : Subject.tiengAnh.defaultSeedRate)
+
+                  let rTG = UserDefaults.standard.integer(forKey: "defaultRate_v3_troGiang")
+                  rateTroGiang = rTG > 0 ? rTG : Subject.troGiang.defaultSeedRate
+
+                  selectedFilter = SubjectFilter.fromStorageKey(UserDefaults.standard.string(forKey: "selectedSubjectFilter"))
+                  load()
+              }
+
+              // MARK: Đơn giá mặc định theo môn
+              func defaultRate(for subject: Subject) -> Int {
+                  switch subject {
+                  case .tiengAnh: return rateTiengAnh
+                  case .troGiang: return rateTroGiang
+                  }
+              }
+
+              func setDefaultRate(_ value: Int, for subject: Subject) {
+                  guard value > 0 else { return }
+                  switch subject {
+                  case .tiengAnh: rateTiengAnh = value
+                  case .troGiang: rateTroGiang = value
+                  }
+              }
+
+              var activeSubjectForCreation: Subject {
+                  switch selectedFilter {
+                  case .all: return .tiengAnh
+                  case .subject(let s): return s
+                  }
+              }
+
+              // MARK: Lọc & Tổng hợp
+              func filteredShifts(for filter: SubjectFilter, status: StatusFilter = .all) -> [Shift] {
+                  shifts.filter { s in
+                      let matchSubject: Bool
+                      switch filter {
+                      case .all: matchSubject = true
+                      case .subject(let sub): matchSubject = (s.subject == sub)
+                      }
+
+                      let matchStatus: Bool
+                      switch status {
+                      case .all: matchStatus = true
+                      case .attended: matchStatus = s.attended
+                      case .pending: matchStatus = !s.attended
+                      }
+
+                      return matchSubject && matchStatus
+                  }
+                  .sorted {
+                      if $0.date != $1.date { return $0.date < $1.date }
+                      return $0.subject.rawValue < $1.subject.rawValue
+                  }
+              }
+
+              func months(for filter: SubjectFilter, status: StatusFilter = .all) -> [MonthSummary] {
+                  let list = filteredShifts(for: filter, status: status)
+                  let groups = Dictionary(grouping: list) { Fmt.monthKey($0.date) }
+                  return groups
+                      .map { MonthSummary(id: $0.key, shifts: $0.value.sorted { $0.date < $1.date }) }
+                      .sorted { $0.id > $1.id }
+              }
+
+              func availableMonths(for filter: SubjectFilter) -> [Date] {
+                  let keys = Set(filteredShifts(for: filter).map { Fmt.monthKey($0.date) })
+                  if keys.isEmpty {
+                      return [Fmt.monthKey(Date())]
+                  }
+                  return keys.sorted(by: >)
+              }
+
+              func shiftsInMonth(_ month: Date, filter: SubjectFilter, onlyAttended: Bool = false) -> [Shift] {
+                  let key = Fmt.monthKey(month)
+                  return filteredShifts(for: filter, status: onlyAttended ? .attended : .all)
+                      .filter { Fmt.monthKey($0.date) == key }
+              }
+
+              func totalPay(for filter: SubjectFilter) -> Int {
+                  filteredShifts(for: filter, status: .attended).reduce(0) { $0 + $1.totalAmount }
+              }
+
+              func expectedPay(for filter: SubjectFilter) -> Int {
+                  filteredShifts(for: filter).reduce(0) { $0 + $1.totalAmount }
+              }
+
+              func doneSessions(for filter: SubjectFilter) -> Int {
+                  filteredShifts(for: filter, status: .attended).reduce(0) { $0 + $1.effectiveSessions }
+              }
+
+              func totalSessions(for filter: SubjectFilter) -> Int {
+                  filteredShifts(for: filter).reduce(0) { $0 + $1.effectiveSessions }
+              }
+
+              func doneShiftCount(for filter: SubjectFilter) -> Int {
+                  filteredShifts(for: filter, status: .attended).count
+              }
+
+              func totalShiftCount(for filter: SubjectFilter) -> Int {
+                  filteredShifts(for: filter).count
+              }
+
+              func todayShift(for filter: SubjectFilter) -> Shift? {
+                  filteredShifts(for: filter).first { Fmt.cal.isDateInToday($0.date) }
+              }
+
+              // MARK: Thao tác
+              func toggle(_ id: UUID) {
+                  guard let i = shifts.firstIndex(where: { $0.id == id }) else { return }
+                  shifts[i].attended.toggle()
+                  shifts[i].checkedAt = shifts[i].attended ? Date() : nil
+              }
+
+              func checkInToday(for filter: SubjectFilter) {
+                  let c = Fmt.cal
+                  if let existing = todayShift(for: filter),
+                     let i = shifts.firstIndex(where: { $0.id == existing.id }) {
+                      if !shifts[i].attended {
+                          shifts[i].attended = true
+                          shifts[i].checkedAt = Date()
+                      }
+                  } else {
+                      let sub = activeSubjectForCreation
+                      var new = shifts
+                      new.append(
+                          Shift(
+                              subject: sub,
+                              date: c.startOfDay(for: Date()),
+                              sessions: 1,
+                              rate: defaultRate(for: sub),
+                              attended: true,
+                              checkedAt: Date()
+                          )
+                      )
+                      shifts = new.sorted { $0.date < $1.date }
+                  }
+              }
+
+              func upsert(_ s: Shift) {
+                  var new = shifts
+                  if let i = new.firstIndex(where: { $0.id == s.id }) {
+                      new[i] = s
+                  } else {
+                      new.append(s)
+                  }
+                  shifts = new.sorted { $0.date < $1.date }
+              }
+
+              func delete(_ id: UUID) {
+                  shifts.removeAll { $0.id == id }
+              }
+
+              /// Tạo lịch tự động theo thứ trong tuần (1=CN, 2=T2 ... 7=T7)
+              func generate(
+                  subject: Subject,
+                  weekdays: Set<Int>,
+                  from: Date,
+                  to: Date,
+                  timeNote: String,
+                  sessions: Int,
+                  rate: Int
+              ) -> Int {
+                  let c = Fmt.cal
+                  var day = c.startOfDay(for: from)
+                  let end = c.startOfDay(for: to)
+                  var new = shifts
+                  var added = 0
+                  var guardCount = 0
+                  while day <= end && guardCount < 800 {
+                      let exists = new.contains { $0.subject == subject && c.isDate($0.date, inSameDayAs: day) }
+                      if weekdays.contains(c.component(.weekday, from: day)) && !exists {
+                          new.append(
+                              Shift(
+                                  subject: subject,
+                                  date: day,
+                                  timeNote: timeNote,
+                                  sessions: max(sessions, 1),
+                                  rate: rate
+                              )
+                          )
+                          added += 1
+                      }
+                      day = c.date(byAdding: .day, value: 1, to: day)!
+                      guardCount += 1
+                  }
+                  if added > 0 { shifts = new.sorted { $0.date < $1.date } }
+                  return added
+              }
+
+              // MARK: Báo cáo văn bản & CSV
+              func textReport(month: Date, filter: SubjectFilter, onlyAttended: Bool = true) -> String {
+                  let list = shiftsInMonth(month, filter: filter, onlyAttended: onlyAttended)
+                  var out = "BẢNG CHẤM CÔNG - \(filter.title.uppercased()) (\(Fmt.monthTitle(month)))\n"
+                  out += "--------------------------------\n"
+                  for s in list {
+                      let mark = s.attended ? "✅" : "⬜️"
+                      let timeStr = s.timeNote.isEmpty ? "" : " (\(s.timeNote))"
+                      let caStr = s.effectiveSessions > 1 ? " [\(s.effectiveSessions) ca]" : ""
+                      let subStr = filter == .all ? " [\(s.subject.rawValue)]" : ""
+                      out += "\(mark) \(Fmt.title(s.date))\(timeStr)\(caStr)\(subStr) - \(Fmt.vnd(s.totalAmount))\n"
+                  }
+                  let doneList = list.filter { $0.attended }
+                  let totalCa = doneList.reduce(0) { $0 + $1.effectiveSessions }
+                  let totalMoney = doneList.reduce(0) { $0 + $1.totalAmount }
+                  out += "--------------------------------\n"
+                  out += "Tổng cộng: \(totalCa) ca (\(doneList.count) buổi) = \(Fmt.vnd(totalMoney))"
+                  return out
+              }
+
+              func csvText(for filter: SubjectFilter) -> String {
+                  let f = DateFormatter(); f.dateFormat = "dd/MM/yyyy"
+                  let list = filteredShifts(for: filter)
+                  var out = "Môn học,Ngày,Thứ,Giờ dạy,Số ca,Đơn giá,Điểm danh,Thành tiền,Ghi chú\n"
+                  for s in list {
+                      let mark = s.attended ? "x" : ""
+                      let pay = s.attended ? s.totalAmount : 0
+                      let note = s.note.replacingOccurrences(of: ",", with: " ")
+                      let time = s.timeNote.replacingOccurrences(of: ",", with: " ")
+                      out += "\(s.subject.rawValue),\(f.string(from: s.date)),\(Fmt.weekday(s.date)),\(time),\(s.effectiveSessions),\(s.rate),\(mark),\(pay),\(note)\n"
+                  }
+                  out += "Tổng,,,,\(doneSessions(for: filter)),,,\(totalPay(for: filter)),\n"
+                  return out
+              }
+
+              // MARK: Lưu / đọc
+              private func save() {
+                  let enc = JSONEncoder()
+                  enc.dateEncodingStrategy = .iso8601
+                  enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+                  let p = Payload(savedAt: Date(), shifts: shifts)
+                  guard let data = try? enc.encode(p) else { return }
+                  let fm = FileManager.default
+                  if fm.fileExists(atPath: url.path) {
+                      try? fm.removeItem(at: bakURL)
+                      try? fm.copyItem(at: url, to: bakURL)
+                  }
+                  try? data.write(to: url, options: .atomic)
+                  lastSaved = p.savedAt
+              }
+
+              private func load() {
+                  let dec = JSONDecoder()
+                  dec.dateDecodingStrategy = .iso8601
+                  for u in [url, bakURL, legacyURL] {
+                      if let d = try? Data(contentsOf: u), let p = try? dec.decode(Payload.self, from: d) {
+                          shifts = p.shifts
+                          lastSaved = p.savedAt
+                          loaded = true
+                          if u == legacyURL { save() }
+                          return
+                      }
+                  }
+                  shifts = Store.seed()
+                  loaded = true
+                  save()
+              }
+
+              private static func seed() -> [Shift] {
+                  let c = Fmt.cal
+                  var result: [Shift] = []
+
+                  // Dữ liệu mẫu Tiếng Anh (180k/ca)
+                  let taDone: Set<Int> = [3, 5, 10, 12, 17]
+                  for day in [3, 5, 10, 12, 17, 19, 24, 26, 31] {
+                      if let d = c.date(from: DateComponents(year: 2026, month: 12, day: day)) {
+                          result.append(
+                              Shift(
+                                  subject: .tiengAnh,
+                                  date: d,
+                                  timeNote: (day == 3 || day == 5) ? "6-7h30" : "",
+                                  sessions: 1,
+                                  rate: 180_000,
+                                  attended: taDone.contains(day)
+                              )
+                          )
+                      }
+                  }
+
+                  // Dữ liệu mẫu Trợ giảng (100k/ca, có ngày 2 ca)
+                  let tgItems: [(Int, String, Int, Bool)] = [
+                      (2, "7h-9h", 1, true),
+                      (4, "5h30-7h", 1, true),
+                      (6, "8h-10h30", 1, true),
+                      (7, "5-7h30 + 8-9", 2, true),
+                      (9, "7-10h30", 1, false)
+                  ]
+                  for (day, time, ca, done) in tgItems {
+                      if let d = c.date(from: DateComponents(year: 2026, month: 12, day: day)) {
+                          result.append(
+                              Shift(
+                                  subject: .troGiang,
+                                  date: d,
+                                  timeNote: time,
+                                  sessions: ca,
+                                  rate: 100_000,
+                                  attended: done
+                              )
+                          )
+                      }
+                  }
+
+                  return result.sorted { $0.date < $1.date }
+              }
+          }
+          CHECKDON_EOF
+
+          cat > proj/ChamCong/ReportImageView.swift <<'CHECKDON_EOF'
+          import SwiftUI
+          import UIKit
+
+          // MARK: - Helper lưu ảnh về Thư viện
+
+          final class PhotoSaver: NSObject {
+              private static var active: [PhotoSaver] = []
+              private var completion: ((Error?) -> Void)?
+
+              static func save(_ image: UIImage, completion: @escaping (Error?) -> Void) {
+                  let saver = PhotoSaver()
+                  saver.completion = completion
+                  active.append(saver)
+                  UIImageWriteToSavedPhotosAlbum(
+                      image,
+                      saver,
+                      #selector(didFinish(_:didFinishSavingWithError:contextInfo:)),
+                      nil
+                  )
+              }
+
+              @objc private func didFinish(
+                  _ image: UIImage,
+                  didFinishSavingWithError error: Error?,
+                  contextInfo: UnsafeRawPointer?
+              ) {
+                  DispatchQueue.main.async {
+                      self.completion?(error)
+                      self.completion = nil
+                      PhotoSaver.active.removeAll { $0 === self }
+                  }
+              }
+          }
+
+          struct ActivitySheet: UIViewControllerRepresentable {
+              let items: [Any]
+              func makeUIViewController(context: Context) -> UIActivityViewController {
+                  UIActivityViewController(activityItems: items, applicationActivities: nil)
+              }
+              func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+          }
+
+          // MARK: - Giao diện ảnh bảng lương xuất ra cuối tháng
+
+          struct MonthlyReportCardView: View {
+              let month: Date
+              let filter: SubjectFilter
+              let shifts: [Shift]
+              let onlyAttended: Bool
+
+              private var attendedShifts: [Shift] { shifts.filter { $0.attended } }
+              private var doneSessions: Int { attendedShifts.reduce(0) { $0 + $1.effectiveSessions } }
+              private var totalPay: Int { attendedShifts.reduce(0) { $0 + $1.totalAmount } }
+              private var expectedPay: Int { shifts.reduce(0) { $0 + $1.totalAmount } }
+
+              private var taPay: Int {
+                  attendedShifts.filter { $0.subject == .tiengAnh }.reduce(0) { $0 + $1.totalAmount }
+              }
+              private var taCa: Int {
+                  attendedShifts.filter { $0.subject == .tiengAnh }.reduce(0) { $0 + $1.effectiveSessions }
+              }
+              private var tgPay: Int {
+                  attendedShifts.filter { $0.subject == .troGiang }.reduce(0) { $0 + $1.totalAmount }
+              }
+              private var tgCa: Int {
+                  attendedShifts.filter { $0.subject == .troGiang }.reduce(0) { $0 + $1.effectiveSessions }
+              }
+
+              var body: some View {
+                  VStack(spacing: 0) {
+                      // Header xanh nước biển
+                      VStack(alignment: .leading, spacing: 10) {
+                          HStack(spacing: 10) {
+                              ZStack {
+                                  RoundedRectangle(cornerRadius: 12)
+                                      .fill(Color.white.opacity(0.2))
+                                      .frame(width: 44, height: 44)
+                                  Image(systemName: "calendar.badge.checkmark")
+                                      .font(.system(size: 22, weight: .bold))
+                                      .foregroundStyle(.white)
+                              }
+
+                              VStack(alignment: .leading, spacing: 2) {
+                                  Text("BẢNG CHẤM CÔNG & LƯƠNG")
+                                      .font(.system(size: 16, weight: .heavy, design: .rounded))
+                                      .foregroundStyle(.white)
+                                  Text("\(Fmt.monthTitle(month))  ·  \(filter.title)")
+                                      .font(.system(size: 13, weight: .semibold))
+                                      .foregroundStyle(.white.opacity(0.9))
+                              }
+                              Spacer()
+                          }
+
+                          // Tổng lương nổi bật
+                          HStack(alignment: .bottom) {
+                              VStack(alignment: .leading, spacing: 4) {
+                                  Text("TỔNG LƯƠNG THỰC NHẬN")
+                                      .font(.system(size: 11, weight: .bold))
+                                      .foregroundStyle(.white.opacity(0.85))
+                                  Text(Fmt.vnd(totalPay))
+                                      .font(.system(size: 32, weight: .heavy, design: .rounded))
+                                      .foregroundStyle(.white)
+                              }
+                              Spacer()
+                              VStack(alignment: .trailing, spacing: 4) {
+                                  Text("\(doneSessions) ca đã dạy")
+                                      .font(.system(size: 13, weight: .bold))
+                                      .padding(.horizontal, 10)
+                                      .padding(.vertical, 5)
+                                      .background(Color.white.opacity(0.22), in: Capsule())
+                                      .foregroundStyle(.white)
+                                  Text("\(attendedShifts.count)/\(shifts.count) buổi")
+                                      .font(.system(size: 11, weight: .medium))
+                                      .foregroundStyle(.white.opacity(0.88))
+                              }
+                          }
+                          .padding(14)
+                          .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 14))
+
+                          // Nếu xem Tất cả môn, hiển thị tách nhanh 2 môn
+                          if filter == .all {
+                              HStack(spacing: 8) {
+                                  subjectPill(title: "Tiếng Anh", ca: taCa, money: taPay)
+                                  subjectPill(title: "Trợ giảng", ca: tgCa, money: tgPay)
+                              }
+                          }
+                      }
+                      .padding(18)
+                      .background(
+                          LinearGradient(
+                              colors: [Theme.oceanDeep, Theme.ocean, Theme.oceanBright],
+                              startPoint: .topLeading,
+                              endPoint: .bottomTrailing
+                          )
+                      )
+
+                      // Tiêu đề bảng lịch dạy
+                      HStack {
+                          Text("NGÀY & LỊCH DẠY")
+                              .frame(maxWidth: .infinity, alignment: .leading)
+                          Text("CA")
+                              .frame(width: 44, alignment: .center)
+                          Text("THÀNH TIỀN")
+                              .frame(width: 98, alignment: .trailing)
+                      }
+                      .font(.system(size: 11, weight: .bold))
+                      .foregroundStyle(Theme.oceanDeep)
+                      .padding(.horizontal, 16)
+                      .padding(.vertical, 10)
+                      .background(Theme.oceanSoft)
+
+                      // Danh sách buổi dạy
+                      if shifts.isEmpty {
+                          Text("Không có buổi dạy nào trong \(Fmt.monthTitle(month))")
+                              .font(.system(size: 13))
+                              .foregroundStyle(.secondary)
+                              .padding(24)
+                              .frame(maxWidth: .infinity)
+                              .background(Color.white)
+                      } else {
+                          VStack(spacing: 0) {
+                              ForEach(Array(shifts.enumerated()), id: \.element.id) { idx, s in
+                                  HStack(alignment: .center, spacing: 8) {
+                                      Image(systemName: s.attended ? "checkmark.circle.fill" : "circle")
+                                          .font(.system(size: 15))
+                                          .foregroundStyle(s.attended ? Theme.ocean : Color.gray.opacity(0.45))
+
+                                      VStack(alignment: .leading, spacing: 2) {
+                                          HStack(spacing: 5) {
+                                              Text(Fmt.title(s.date))
+                                                  .font(.system(size: 13, weight: .bold))
+                                                  .foregroundStyle(.primary)
+                                              if !s.timeNote.isEmpty {
+                                                  Text("(\(s.timeNote))")
+                                                      .font(.system(size: 12))
+                                                      .foregroundStyle(.secondary)
+                                              }
+                                          }
+
+                                          HStack(spacing: 6) {
+                                              if filter == .all {
+                                                  Text(s.subject.rawValue)
+                                                      .font(.system(size: 10, weight: .semibold))
+                                                      .foregroundStyle(s.subject.accentColor)
+                                                      .padding(.horizontal, 6)
+                                                      .padding(.vertical, 2)
+                                                      .background(s.subject.accentColor.opacity(0.12), in: Capsule())
+                                              }
+                                              if !s.note.isEmpty {
+                                                  Text(s.note)
+                                                      .font(.system(size: 11))
+                                                      .foregroundStyle(.secondary)
+                                                      .lineLimit(1)
+                                              }
+                                          }
+                                      }
+                                      .frame(maxWidth: .infinity, alignment: .leading)
+
+                                      Text("\(s.effectiveSessions) ca")
+                                          .font(.system(size: 11, weight: .bold))
+                                          .foregroundStyle(s.effectiveSessions > 1 ? Theme.oceanDeep : .secondary)
+                                          .padding(.horizontal, 7)
+                                          .padding(.vertical, 3)
+                                          .background(
+                                              s.effectiveSessions > 1 ? Theme.oceanSoft : Color(.systemGray6),
+                                              in: Capsule()
+                                          )
+                                          .frame(width: 44, alignment: .center)
+
+                                      Text(s.attended ? Fmt.vnd(s.totalAmount) : "Chưa dạy")
+                                          .font(.system(size: 13, weight: .bold, design: .rounded))
+                                          .foregroundStyle(s.attended ? Theme.oceanDeep : .secondary)
+                                          .frame(width: 98, alignment: .trailing)
+                                  }
+                                  .padding(.horizontal, 16)
+                                  .padding(.vertical, 9)
+                                  .background(idx % 2 == 0 ? Color.white : Theme.oceanBg.opacity(0.65))
+
+                                  if idx < shifts.count - 1 {
+                                      Divider().padding(.leading, 40)
+                                  }
+                              }
+                          }
+                      }
+
+                      // Tổng kết chân bảng
+                      HStack {
+                          VStack(alignment: .leading, spacing: 2) {
+                              Text("TỔNG CỘNG (\(doneSessions) ca)")
+                                  .font(.system(size: 13, weight: .heavy))
+                                  .foregroundStyle(.white)
+                              if !onlyAttended && expectedPay != totalPay {
+                                  Text("Dự kiến cả lịch: \(Fmt.vnd(expectedPay))")
+                                      .font(.system(size: 11))
+                                      .foregroundStyle(.white.opacity(0.85))
+                              }
+                          }
+                          Spacer()
+                          Text(Fmt.vnd(totalPay))
+                              .font(.system(size: 20, weight: .heavy, design: .rounded))
+                              .foregroundStyle(.white)
+                      }
+                      .padding(.horizontal, 16)
+                      .padding(.vertical, 13)
+                      .background(Theme.oceanDeep)
+
+                      // Footer chữ ký app
+                      HStack {
+                          Text("App Chấm Công")
+                              .font(.system(size: 10, weight: .semibold))
+                              .foregroundStyle(Theme.ocean)
+                          Spacer()
+                          Text("Xuất lúc \(Fmt.exportStamp(Date()))")
+                              .font(.system(size: 10))
+                              .foregroundStyle(.secondary)
+                      }
+                      .padding(.horizontal, 16)
+                      .padding(.vertical, 8)
+                      .background(Theme.oceanBg)
+                  }
+                  .frame(width: 420)
+                  .background(Color.white)
+                  .clipShape(RoundedRectangle(cornerRadius: 20))
+                  .overlay(
+                      RoundedRectangle(cornerRadius: 20)
+                          .stroke(Theme.oceanBorder, lineWidth: 1.5)
+                  )
+                  .padding(14)
+                  .background(Theme.oceanBg)
+              }
+
+              private func subjectPill(title: String, ca: Int, money: Int) -> some View {
+                  HStack {
+                      VStack(alignment: .leading, spacing: 2) {
+                          Text(title)
+                              .font(.system(size: 11, weight: .bold))
+                              .foregroundStyle(.white.opacity(0.9))
+                          Text("\(ca) ca · \(Fmt.vnd(money))")
+                              .font(.system(size: 12, weight: .heavy, design: .rounded))
+                              .foregroundStyle(.white)
+                      }
+                      Spacer()
+                  }
+                  .padding(.horizontal, 10)
+                  .padding(.vertical, 7)
+                  .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
+              }
+          }
+
+          // MARK: - Màn hình xem trước & xuất ảnh cuối tháng
+
+          struct ExportImageSheet: View {
+              @EnvironmentObject var store: Store
+              @Environment(\.dismiss) private var dismiss
+
+              @State private var selectedFilter: SubjectFilter
+              @State private var selectedMonth: Date
+              @State private var onlyAttended = true
+              @State private var renderedImage: UIImage?
+              @State private var showShareSheet = false
+              @State private var alertMessage: String?
+
+              init(initialMonth: Date, initialFilter: SubjectFilter) {
+                  _selectedMonth = State(initialValue: Fmt.monthKey(initialMonth))
+                  _selectedFilter = State(initialValue: initialFilter)
+              }
+
+              private var months: [Date] {
+                  store.availableMonths(for: selectedFilter)
+              }
+
+              private var currentShifts: [Shift] {
+                  store.shiftsInMonth(selectedMonth, filter: selectedFilter, onlyAttended: onlyAttended)
+              }
+
+              var body: some View {
+                  NavigationStack {
+                      VStack(spacing: 0) {
+                          // Bộ lọc xuất ảnh
+                          VStack(spacing: 10) {
+                              // Chọn môn
+                              HStack(spacing: 8) {
+                                  filterChip("Tất cả", filter: .all)
+                                  filterChip("Tiếng Anh", filter: .subject(.tiengAnh))
+                                  filterChip("Trợ giảng", filter: .subject(.troGiang))
+                              }
+
+                              HStack {
+                                  Menu {
+                                      ForEach(months, id: \.self) { m in
+                                          Button(Fmt.monthTitle(m)) {
+                                              selectedMonth = m
+                                              renderNow()
+                                          }
+                                      }
+                                  } label: {
+                                      HStack(spacing: 6) {
+                                          Image(systemName: "calendar")
+                                          Text(Fmt.monthTitle(selectedMonth))
+                                              .fontWeight(.semibold)
+                                          Image(systemName: "chevron.down")
+                                              .font(.caption)
+                                      }
+                                      .font(.subheadline)
+                                      .foregroundStyle(Theme.oceanDeep)
+                                      .padding(.horizontal, 12)
+                                      .padding(.vertical, 8)
+                                      .background(Theme.oceanSoft, in: Capsule())
+                                  }
+
+                                  Spacer()
+
+                                  Toggle("Chỉ buổi đã dạy", isOn: $onlyAttended)
+                                      .labelsHidden()
+                                  Text("Chỉ đã dạy")
+                                      .font(.subheadline)
+                                      .foregroundStyle(.secondary)
+                              }
+                          }
+                          .padding(.horizontal, 16)
+                          .padding(.vertical, 12)
+                          .background(Color.white)
+
+                          Divider()
+
+                          // Xem trước hình ảnh xuất ra
+                          ScrollView {
+                              if let img = renderedImage {
+                                  Image(uiImage: img)
+                                      .resizable()
+                                      .scaledToFit()
+                                      .clipShape(RoundedRectangle(cornerRadius: 16))
+                                      .shadow(color: Theme.ocean.opacity(0.15), radius: 10, y: 4)
+                                      .padding(16)
+                              } else {
+                                  ProgressView("Đang tạo ảnh bảng lương...")
+                                      .padding(40)
+                              }
+                          }
+                          .background(Theme.oceanBg)
+
+                          // Thanh nút hành động
+                          VStack(spacing: 10) {
+                              HStack(spacing: 10) {
+                                  Button {
+                                      guard let img = renderedImage else { return }
+                                      PhotoSaver.save(img) { err in
+                                          if let err = err {
+                                              alertMessage = "Không thể lưu ảnh: \(err.localizedDescription)"
+                                          } else {
+                                              alertMessage = "Đã lưu ảnh bảng lương \(Fmt.monthTitle(selectedMonth)) vào Thư viện ảnh!"
+                                          }
+                                      }
+                                  } label: {
+                                      Label("Lưu về máy", systemImage: "square.and.arrow.down.fill")
+                                          .font(.subheadline.bold())
+                                          .frame(maxWidth: .infinity)
+                                          .padding(.vertical, 13)
+                                          .background(Theme.oceanSoft, in: RoundedRectangle(cornerRadius: 14))
+                                          .foregroundStyle(Theme.oceanDeep)
+                                  }
+
+                                  Button {
+                                      showShareSheet = true
+                                  } label: {
+                                      Label("Gửi / Chia sẻ ảnh", systemImage: "paperplane.fill")
+                                          .font(.subheadline.bold())
+                                          .frame(maxWidth: .infinity)
+                                          .padding(.vertical, 13)
+                                          .background(Theme.oceanDeep, in: RoundedRectangle(cornerRadius: 14))
+                                          .foregroundStyle(.white)
+                                  }
+                              }
+                          }
+                          .padding(14)
+                          .background(Color.white)
+                      }
+                      .navigationTitle("Xuất ảnh bảng lương")
+                      .navigationBarTitleDisplayMode(.inline)
+                      .toolbar {
+                          ToolbarItem(placement: .cancellationAction) {
+                              Button("Đóng") { dismiss() }
+                          }
+                          ToolbarItem(placement: .navigationBarTrailing) {
+                              Button {
+                                  let report = store.textReport(month: selectedMonth, filter: selectedFilter, onlyAttended: onlyAttended)
+                                  UIPasteboard.general.string = report
+                                  alertMessage = "Đã sao chép báo cáo dạng chữ!"
+                              } label: {
+                                  Image(systemName: "doc.on.doc")
+                              }
+                          }
+                      }
+                      .onAppear {
+                          if !months.contains(selectedMonth), let first = months.first {
+                              selectedMonth = first
+                          }
+                          renderNow()
+                      }
+                      .onChange(of: onlyAttended) { _ in renderNow() }
+                      .sheet(isPresented: $showShareSheet) {
+                          if let img = renderedImage {
+                              ActivitySheet(items: [img])
+                          }
+                      }
+                      .alert("Thông báo", isPresented: Binding(
+                          get: { alertMessage != nil },
+                          set: { if !$0 { alertMessage = nil } }
+                      )) {
+                          Button("OK", role: .cancel) {}
+                      } message: {
+                          Text(alertMessage ?? "")
+                      }
+                  }
+              }
+
+              private func filterChip(_ title: String, filter: SubjectFilter) -> some View {
+                  let active = selectedFilter == filter
+                  return Button {
+                      selectedFilter = filter
+                      let ms = store.availableMonths(for: filter)
+                      if !ms.contains(selectedMonth), let first = ms.first {
+                          selectedMonth = first
+                      }
+                      renderNow()
+                  } label: {
+                      Text(title)
+                          .font(.subheadline.weight(.semibold))
+                          .frame(maxWidth: .infinity)
+                          .padding(.vertical, 8)
+                          .background(active ? Theme.ocean : Theme.oceanSoft, in: Capsule())
+                          .foregroundStyle(active ? .white : Theme.oceanDeep)
+                  }
+              }
+
+              @MainActor
+              private func renderNow() {
+                  let view = MonthlyReportCardView(
+                      month: selectedMonth,
+                      filter: selectedFilter,
+                      shifts: currentShifts,
+                      onlyAttended: onlyAttended
+                  )
+                  let renderer = ImageRenderer(content: view)
+                  renderer.scale = 3.0
+                  renderedImage = renderer.uiImage
+              }
+          }
+          CHECKDON_EOF
+
+          cat > proj/ChamCong/Views.swift <<'CHECKDON_EOF'
+          import SwiftUI
+          import UIKit
+
+          private func tap() { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
+
+          // MARK: - Root + Menu trượt 3 gạch bên trái
+
+          struct RootView: View {
+              @EnvironmentObject var store: Store
+              @State private var showDrawer = false
+              @State private var exportReq: ExportRequest?
+              @State private var showAutoFromDrawer = false
+
+              var body: some View {
+                  ZStack(alignment: .leading) {
+                      TabView {
+                          AttendanceView(
+                              onOpenDrawer: { withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) { showDrawer = true } },
+                              onExportMonth: { month in exportReq = ExportRequest(month: month, filter: store.selectedFilter) }
+                          )
+                          .tabItem { Label("Điểm danh", systemImage: "checkmark.circle.fill") }
+
+                          SummaryView(
+                              onOpenDrawer: { withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) { showDrawer = true } },
+                              onExportMonth: { month, filter in exportReq = ExportRequest(month: month, filter: filter) }
+                          )
+                          .tabItem { Label("Tổng kết", systemImage: "chart.bar.fill") }
+                      }
+
+                      if showDrawer {
+                          Color.black.opacity(0.35)
+                              .ignoresSafeArea()
+                              .onTapGesture {
+                                  withAnimation(.spring(response: 0.25, dampingFraction: 0.9)) { showDrawer = false }
+                              }
+                              .transition(.opacity)
+                              .zIndex(1)
+
+                          SidebarDrawerView(
+                              onClose: {
+                                  withAnimation(.spring(response: 0.25, dampingFraction: 0.9)) { showDrawer = false }
+                              },
+                              onExportCurrent: {
+                                  withAnimation(.spring(response: 0.25, dampingFraction: 0.9)) { showDrawer = false }
+                                  let m = store.availableMonths(for: store.selectedFilter).first ?? Date()
+                                  exportReq = ExportRequest(month: m, filter: store.selectedFilter)
+                              },
+                              onOpenAuto: {
+                                  withAnimation(.spring(response: 0.25, dampingFraction: 0.9)) { showDrawer = false }
+                                  showAutoFromDrawer = true
+                              }
+                          )
+                          .frame(width: 285)
+                          .transition(.move(edge: .leading))
+                          .zIndex(2)
+                      }
+                  }
+                  .sheet(item: $exportReq) { req in
+                      ExportImageSheet(initialMonth: req.month, initialFilter: req.filter)
+                  }
+                  .sheet(isPresented: $showAutoFromDrawer) {
+                      AutoSheet(initialSubject: store.activeSubjectForCreation)
+                  }
+              }
+          }
+
+          // MARK: - Sidebar Menu 3 gạch (Phân chia Tiếng Anh & Trợ giảng)
+
+          struct SidebarDrawerView: View {
+              @EnvironmentObject var store: Store
+              let onClose: () -> Void
+              let onExportCurrent: () -> Void
+              let onOpenAuto: () -> Void
+
+              var body: some View {
+                  VStack(alignment: .leading, spacing: 0) {
+                      // Header xanh nước biển
+                      VStack(alignment: .leading, spacing: 10) {
+                          HStack {
+                              ZStack {
+                                  RoundedRectangle(cornerRadius: 12)
+                                      .fill(Color.white.opacity(0.22))
+                                      .frame(width: 44, height: 44)
+                                  Image(systemName: "calendar.badge.checkmark")
+                                      .font(.title3.bold())
+                                      .foregroundStyle(.white)
+                              }
+                              Spacer()
+                              Button(action: onClose) {
+                                  Image(systemName: "xmark")
+                                      .font(.subheadline.bold())
+                                      .foregroundStyle(.white.opacity(0.9))
+                                      .padding(8)
+                                      .background(Color.white.opacity(0.18), in: Circle())
+                              }
+                          }
+
+                          Text("Chấm Công")
+                              .font(.title2.bold())
+                              .foregroundStyle(.white)
+
+                          Text("Tổng thu nhập 2 môn: \(Fmt.vnd(store.totalPay(for: .all)))")
+                              .font(.caption.weight(.semibold))
+                              .foregroundStyle(.white.opacity(0.92))
+                              .padding(.horizontal, 10)
+                              .padding(.vertical, 5)
+                              .background(Color.white.opacity(0.18), in: Capsule())
+                      }
+                      .padding(.top, 60)
+                      .padding(.horizontal, 18)
+                      .padding(.bottom, 18)
+                      .background(
+                          LinearGradient(
+                              colors: [Theme.oceanDeep, Theme.ocean, Theme.oceanBright],
+                              startPoint: .topLeading,
+                              endPoint: .bottomTrailing
+                          )
+                      )
+
+                      ScrollView {
+                          VStack(alignment: .leading, spacing: 8) {
+                              Text("PHÂN CHIA CA DẠY")
+                                  .font(.caption.bold())
+                                  .foregroundStyle(.secondary)
+                                  .padding(.horizontal, 18)
+                                  .padding(.top, 18)
+                                  .padding(.bottom, 4)
+
+                              drawerSubjectButton(
+                                  title: Subject.tiengAnh.rawValue,
+                                  subtitle: "\(store.doneSessions(for: .subject(.tiengAnh))) ca · \(Fmt.shortK(store.defaultRate(for: .tiengAnh)))/ca",
+                                  amount: Fmt.vnd(store.totalPay(for: .subject(.tiengAnh))),
+                                  icon: Subject.tiengAnh.icon,
+                                  filter: .subject(.tiengAnh)
+                              )
+
+                              drawerSubjectButton(
+                                  title: Subject.troGiang.rawValue,
+                                  subtitle: "\(store.doneSessions(for: .subject(.troGiang))) ca · \(Fmt.shortK(store.defaultRate(for: .troGiang)))/ca",
+                                  amount: Fmt.vnd(store.totalPay(for: .subject(.troGiang))),
+                                  icon: Subject.troGiang.icon,
+                                  filter: .subject(.troGiang)
+                              )
+
+                              drawerSubjectButton(
+                                  title: "Tất cả môn",
+                                  subtitle: "\(store.doneSessions(for: .all)) ca đã dạy",
+                                  amount: Fmt.vnd(store.totalPay(for: .all)),
+                                  icon: "square.grid.2x2.fill",
+                                  filter: .all
+                              )
+
+                              Divider().padding(.vertical, 10).padding(.horizontal, 18)
+
+                              Text("TIỆN ÍCH NHANH")
+                                  .font(.caption.bold())
+                                  .foregroundStyle(.secondary)
+                                  .padding(.horizontal, 18)
+                                  .padding(.bottom, 4)
+
+                              Button(action: onExportCurrent) {
+                                  HStack(spacing: 12) {
+                                      Image(systemName: "photo.fill")
+                                          .foregroundStyle(Theme.ocean)
+                                          .frame(width: 24)
+                                      Text("Xuất ảnh lương cuối tháng")
+                                          .font(.subheadline.weight(.semibold))
+                                          .foregroundStyle(.primary)
+                                      Spacer()
+                                  }
+                                  .padding(.horizontal, 18)
+                                  .padding(.vertical, 11)
+                              }
+
+                              Button(action: onOpenAuto) {
+                                  HStack(spacing: 12) {
+                                      Image(systemName: "calendar.badge.plus")
+                                          .foregroundStyle(Theme.ocean)
+                                          .frame(width: 24)
+                                      Text("Tạo lịch dạy tự động")
+                                          .font(.subheadline.weight(.semibold))
+                                          .foregroundStyle(.primary)
+                                      Spacer()
+                                  }
+                                  .padding(.horizontal, 18)
+                                  .padding(.vertical, 11)
+                              }
+                          }
+                      }
+
+                      Spacer()
+
+                      if let t = store.lastSaved {
+                          Text("Tự động lưu lúc \(Fmt.clockSec(t))")
+                              .font(.caption2)
+                              .foregroundStyle(.secondary)
+                              .padding(16)
+                      }
+                  }
+                  .background(Color.white)
+                  .ignoresSafeArea()
+                  .shadow(color: .black.opacity(0.18), radius: 14, x: 4, y: 0)
+              }
+
+              private func drawerSubjectButton(
+                  title: String,
+                  subtitle: String,
+                  amount: String,
+                  icon: String,
+                  filter: SubjectFilter
+              ) -> some View {
+                  let active = store.selectedFilter == filter
+                  return Button {
+                      tap()
+                      store.selectedFilter = filter
+                      onClose()
+                  } label: {
+                      HStack(spacing: 12) {
+                          Image(systemName: icon)
+                              .font(.body)
+                              .foregroundStyle(active ? .white : Theme.ocean)
+                              .frame(width: 34, height: 34)
+                              .background(active ? Theme.ocean : Theme.oceanSoft, in: RoundedRectangle(cornerRadius: 10))
+
+                          VStack(alignment: .leading, spacing: 2) {
+                              Text(title)
+                                  .font(.subheadline.bold())
+                                  .foregroundStyle(active ? Theme.oceanDeep : .primary)
+                              Text(subtitle)
+                                  .font(.caption)
+                                  .foregroundStyle(.secondary)
+                          }
+                          Spacer()
+                          Text(amount)
+                              .font(.caption.bold())
+                              .foregroundStyle(active ? Theme.ocean : .secondary)
+                      }
+                      .padding(.horizontal, 12)
+                      .padding(.vertical, 10)
+                      .background(active ? Theme.oceanSoft : Color.clear, in: RoundedRectangle(cornerRadius: 14))
+                      .padding(.horizontal, 10)
+                  }
+              }
+          }
+
+          // MARK: - Màn hình Điểm danh chính (tông xanh nước biển)
+
+          struct AttendanceView: View {
+              @EnvironmentObject var store: Store
+              let onOpenDrawer: () -> Void
+              let onExportMonth: (Date) -> Void
+
+              @State private var statusFilter: StatusFilter = .all
+              @State private var editing: Shift?
+              @State private var showAdd = false
+              @State private var showAuto = false
+              @State private var showRateAlert = false
+              @State private var rateInput = ""
+              @State private var toastText: String?
+
+              private var currentFilter: SubjectFilter { store.selectedFilter }
+
+              var body: some View {
+                  NavigationStack {
+                      ZStack(alignment: .bottom) {
+                          ScrollView {
+                              VStack(spacing: 14) {
+                                  incomeSummaryCard
+
+                                  todayBanner
+
+                                  // Bộ lọc Tất cả / Đã dạy / Chưa dạy
+                                  HStack(spacing: 8) {
+                                      ForEach(StatusFilter.allCases) { st in
+                                          let active = statusFilter == st
+                                          Button {
+                                              tap()
+                                              statusFilter = st
+                                          } label: {
+                                              Text(st.rawValue)
+                                                  .font(.subheadline.weight(.semibold))
+                                                  .padding(.horizontal, 16)
+                                                  .padding(.vertical, 8)
+                                                  .background(active ? Theme.ocean : Color.white, in: Capsule())
+                                                  .foregroundStyle(active ? .white : Theme.oceanDeep)
+                                                  .overlay(
+                                                      Capsule().stroke(active ? Color.clear : Theme.oceanBorder, lineWidth: 1)
+                                                  )
+                                          }
+                                      }
+                                      Spacer()
+                                  }
+
+                                  let monthList = store.months(for: currentFilter, status: statusFilter)
+                                  if monthList.isEmpty {
+                                      VStack(spacing: 10) {
+                                          Image(systemName: "calendar.badge.exclamationmark")
+                                              .font(.largeTitle)
+                                              .foregroundStyle(Theme.ocean.opacity(0.6))
+                                          Text("Chưa có ca dạy nào ở mục này")
+                                              .font(.subheadline)
+                                              .foregroundStyle(.secondary)
+                                      }
+                                      .frame(maxWidth: .infinity)
+                                      .padding(.vertical, 40)
+                                      .background(Color.white, in: RoundedRectangle(cornerRadius: 20))
+                                      .overlay(RoundedRectangle(cornerRadius: 20).stroke(Theme.oceanBorder, lineWidth: 1))
+                                  } else {
+                                      ForEach(monthList) { m in
+                                          monthCard(m)
+                                      }
+                                  }
+                              }
+                              .padding(.horizontal, 14)
+                              .padding(.top, 10)
+                              .padding(.bottom, 86)
+                          }
+                          .background(Theme.oceanBg.ignoresSafeArea())
+
+                          // Nút nổi + Thêm ca dạy
+                          Button {
+                              tap()
+                              showAdd = true
+                          } label: {
+                              Label("Thêm ca dạy", systemImage: "plus")
+                                  .font(.headline)
+                                  .foregroundStyle(.white)
+                                  .padding(.horizontal, 24)
+                                  .padding(.vertical, 13)
+                                  .background(Theme.oceanDeep, in: Capsule())
+                                  .shadow(color: Theme.oceanDeep.opacity(0.32), radius: 10, y: 5)
+                          }
+                          .padding(.bottom, 14)
+
+                          if let msg = toastText {
+                              Text(msg)
+                                  .font(.caption.bold())
+                                  .foregroundStyle(.white)
+                                  .padding(.horizontal, 14)
+                                  .padding(.vertical, 8)
+                                  .background(Theme.oceanDeep.opacity(0.92), in: Capsule())
+                                  .padding(.bottom, 74)
+                                  .transition(.opacity)
+                          }
+                      }
+                      .navigationTitle(currentFilter.title)
+                      .navigationBarTitleDisplayMode(.inline)
+                      .toolbar {
+                          // Nút 3 gạch ở góc trái
+                          ToolbarItem(placement: .navigationBarLeading) {
+                              Button {
+                                  tap()
+                                  onOpenDrawer()
+                              } label: {
+                                  Image(systemName: "line.3.horizontal")
+                                      .font(.title3.weight(.semibold))
+                                      .foregroundStyle(Theme.oceanDeep)
+                              }
+                          }
+
+                          ToolbarItem(placement: .navigationBarTrailing) {
+                              HStack(spacing: 12) {
+                                  Button {
+                                      tap()
+                                      let m = store.availableMonths(for: currentFilter).first ?? Date()
+                                      onExportMonth(m)
+                                  } label: {
+                                      Image(systemName: "photo.badge.arrow.down")
+                                          .foregroundStyle(Theme.ocean)
+                                  }
+
+                                  Menu {
+                                      Button { showAdd = true } label: { Label("Thêm ca dạy", systemImage: "plus") }
+                                      Button { showAuto = true } label: { Label("Tạo lịch tự động", systemImage: "calendar.badge.plus") }
+                                      Button {
+                                          let m = store.availableMonths(for: currentFilter).first ?? Date()
+                                          UIPasteboard.general.string = store.textReport(month: m, filter: currentFilter, onlyAttended: true)
+                                          showToast("Đã sao chép báo cáo tháng!")
+                                      } label: { Label("Sao chép báo cáo chữ", systemImage: "doc.on.doc") }
+                                  } label: {
+                                      Image(systemName: "ellipsis.circle.fill")
+                                          .foregroundStyle(Theme.ocean)
+                                  }
+                              }
+                          }
+                      }
+                      .sheet(item: $editing) { s in
+                          ShiftEditor(shift: s, isNew: false)
+                      }
+                      .sheet(isPresented: $showAdd) {
+                          let sub = store.activeSubjectForCreation
+                          ShiftEditor(
+                              shift: Shift(subject: sub, date: Date(), sessions: 1, rate: store.defaultRate(for: sub)),
+                              isNew: true
+                          )
+                      }
+                      .sheet(isPresented: $showAuto) {
+                          AutoSheet(initialSubject: store.activeSubjectForCreation)
+                      }
+                      .alert("Đổi đơn giá \(store.activeSubjectForCreation.rawValue)", isPresented: $showRateAlert) {
+                          TextField("VD: 180000", text: $rateInput)
+                              .keyboardType(.numberPad)
+                          Button("Huỷ", role: .cancel) {}
+                          Button("Lưu") {
+                              if let n = Int(rateInput.filter { $0.isNumber }), n > 0 {
+                                  store.setDefaultRate(n, for: store.activeSubjectForCreation)
+                              }
+                          }
+                      } message: {
+                          Text("Áp dụng làm đơn giá mặc định cho các ca mới của môn \(store.activeSubjectForCreation.rawValue).")
+                      }
+                  }
+              }
+
+              private var incomeSummaryCard: some View {
+                  let pay = store.totalPay(for: currentFilter)
+                  let doneCa = store.doneSessions(for: currentFilter)
+                  let doneBuoi = store.doneShiftCount(for: currentFilter)
+                  let totalBuoi = store.totalShiftCount(for: currentFilter)
+
+                  return VStack(alignment: .leading, spacing: 10) {
+                      HStack {
+                          Text("TẠM TÍNH THU NHẬP")
+                              .font(.caption.bold())
+                              .foregroundStyle(Theme.oceanDeep.opacity(0.75))
+                          Spacer()
+
+                          if case .subject(let sub) = currentFilter {
+                              Button {
+                                  rateInput = String(store.defaultRate(for: sub))
+                                  showRateAlert = true
+                              } label: {
+                                  Label("\(Fmt.shortK(store.defaultRate(for: sub)))/ca", systemImage: "pencil")
+                                      .font(.caption.bold())
+                                      .foregroundStyle(Theme.ocean)
+                                      .padding(.horizontal, 10)
+                                      .padding(.vertical, 5)
+                                      .background(Theme.oceanSoft, in: Capsule())
+                              }
+                          } else {
+                              Text("2 môn học")
+                                  .font(.caption.bold())
+                                  .foregroundStyle(Theme.ocean)
+                                  .padding(.horizontal, 10)
+                                  .padding(.vertical, 5)
+                                  .background(Theme.oceanSoft, in: Capsule())
+                          }
+                      }
+
+                      if case .subject(let sub) = currentFilter {
+                          Text("\(doneCa) ca × \(Fmt.vnd(store.defaultRate(for: sub))) (mặc định)")
+                              .font(.caption)
+                              .foregroundStyle(.secondary)
+                      } else {
+                          Text("Tiếng Anh: \(Fmt.vnd(store.totalPay(for: .subject(.tiengAnh)))) · Trợ giảng: \(Fmt.vnd(store.totalPay(for: .subject(.troGiang))))")
+                              .font(.caption)
+                              .foregroundStyle(.secondary)
+                      }
+
+                      HStack(alignment: .bottom) {
+                          Text(Fmt.vnd(pay))
+                              .font(.system(size: 32, weight: .heavy, design: .rounded))
+                              .foregroundStyle(Theme.ocean)
+                          Spacer()
+                          Text("\(doneBuoi)/\(totalBuoi) mục đã dạy")
+                              .font(.caption.bold())
+                              .foregroundStyle(Theme.oceanDeep)
+                              .padding(.horizontal, 11)
+                              .padding(.vertical, 6)
+                              .background(Theme.oceanSoft, in: Capsule())
+                      }
+                  }
+                  .padding(16)
+                  .background(Color.white, in: RoundedRectangle(cornerRadius: 20))
+                  .overlay(
+                      RoundedRectangle(cornerRadius: 20)
+                          .stroke(Theme.oceanBorder, lineWidth: 1.2)
+                  )
+                  .shadow(color: Theme.ocean.opacity(0.08), radius: 8, y: 3)
+              }
+
+              @ViewBuilder private var todayBanner: some View {
+                  if let t = store.todayShift(for: currentFilter), t.attended {
+                      HStack {
+                          Image(systemName: "checkmark.seal.fill")
+                              .foregroundStyle(Theme.ocean)
+                          Text("Hôm nay đã điểm danh" + (t.checkedAt.map { " lúc \(Fmt.clock($0))" } ?? ""))
+                              .font(.subheadline.weight(.medium))
+                              .foregroundStyle(Theme.oceanDeep)
+                          Spacer()
+                      }
+                      .padding(.horizontal, 14)
+                      .padding(.vertical, 11)
+                      .background(Theme.oceanSoft, in: RoundedRectangle(cornerRadius: 14))
+                  } else {
+                      Button {
+                          tap()
+                          store.checkInToday(for: currentFilter)
+                      } label: {
+                          HStack {
+                              Image(systemName: "checkmark.circle.fill")
+                              Text(store.todayShift(for: currentFilter) == nil
+                                   ? "Điểm danh hôm nay (thêm ca \(store.activeSubjectForCreation.rawValue))"
+                                   : "Điểm danh hôm nay")
+                                  .font(.subheadline.bold())
+                          }
+                          .foregroundStyle(.white)
+                          .frame(maxWidth: .infinity)
+                          .padding(.vertical, 12)
+                          .background(
+                              LinearGradient(colors: [Theme.ocean, Theme.oceanBright], startPoint: .leading, endPoint: .trailing),
+                              in: RoundedRectangle(cornerRadius: 14)
+                          )
+                      }
+                  }
+              }
+
+              private func monthCard(_ m: MonthSummary) -> some View {
+                  VStack(spacing: 0) {
+                      HStack {
+                          VStack(alignment: .leading, spacing: 2) {
+                              Text(Fmt.monthTitle(m.id))
+                                  .font(.headline)
+                                  .foregroundStyle(Theme.oceanDeep)
+                              Text("\(m.doneSessions) ca đã dạy · \(Fmt.vnd(m.pay))")
+                                  .font(.caption)
+                                  .foregroundStyle(.secondary)
+                          }
+                          Spacer()
+                          Button {
+                              tap()
+                              onExportMonth(m.id)
+                          } label: {
+                              Label("Xuất ảnh", systemImage: "photo")
+                                  .font(.caption.bold())
+                                  .foregroundStyle(Theme.ocean)
+                                  .padding(.horizontal, 10)
+                                  .padding(.vertical, 6)
+                                  .background(Theme.oceanSoft, in: Capsule())
+                          }
+                      }
+                      .padding(.horizontal, 14)
+                      .padding(.vertical, 12)
+
+                      Divider().padding(.horizontal, 12)
+
+                      ForEach(Array(m.shifts.enumerated()), id: \.element.id) { idx, s in
+                          ShiftCardRow(
+                              shift: s,
+                              showSubjectBadge: currentFilter == .all,
+                              onToggle: { tap(); store.toggle(s.id) },
+                              onEdit: { editing = s },
+                              onDelete: { tap(); store.delete(s.id) }
+                          )
+                          if idx < m.shifts.count - 1 {
+                              Divider().padding(.leading, 56)
+                          }
+                      }
+                  }
+                  .background(Color.white, in: RoundedRectangle(cornerRadius: 20))
+                  .overlay(
+                      RoundedRectangle(cornerRadius: 20)
+                          .stroke(Theme.oceanBorder, lineWidth: 1)
+                  )
+              }
+
+              private func showToast(_ text: String) {
+                  withAnimation { toastText = text }
+                  DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                      withAnimation { toastText = nil }
+                  }
+              }
+          }
+
+          struct ShiftCardRow: View {
+              let shift: Shift
+              let showSubjectBadge: Bool
+              let onToggle: () -> Void
+              let onEdit: () -> Void
+              let onDelete: () -> Void
+
+              var body: some View {
+                  HStack(spacing: 12) {
+                      Button(action: onToggle) {
+                          ZStack {
+                              Circle()
+                                  .fill(shift.attended ? Theme.ocean : Color.clear)
+                                  .frame(width: 30, height: 30)
+                                  .overlay(
+                                      Circle().stroke(shift.attended ? Theme.ocean : Color.gray.opacity(0.45), lineWidth: 2)
+                                  )
+                              if shift.attended {
+                                  Image(systemName: "checkmark")
+                                      .font(.system(size: 13, weight: .bold))
+                                      .foregroundStyle(.white)
+                              }
+                          }
+                      }
+                      .buttonStyle(.plain)
+
+                      VStack(alignment: .leading, spacing: 5) {
+                          HStack(spacing: 5) {
+                              Text(Fmt.title(shift.date))
+                                  .font(.subheadline.bold())
+                                  .foregroundStyle(.primary)
+                              if !shift.timeNote.isEmpty {
+                                  Text("(\(shift.timeNote))")
+                                      .font(.subheadline)
+                                      .foregroundStyle(.secondary)
+                              }
+                          }
+
+                          HStack(spacing: 6) {
+                              if showSubjectBadge {
+                                  Text(shift.subject.rawValue)
+                                      .font(.caption2.bold())
+                                      .foregroundStyle(shift.subject.accentColor)
+                                      .padding(.horizontal, 8)
+                                      .padding(.vertical, 3)
+                                      .background(shift.subject.accentColor.opacity(0.14), in: Capsule())
+                              }
+
+                              if shift.effectiveSessions > 1 {
+                                  Text("\(shift.effectiveSessions) ca")
+                                      .font(.caption2.bold())
+                                      .foregroundStyle(Theme.oceanDeep)
+                                      .padding(.horizontal, 8)
+                                      .padding(.vertical, 3)
+                                      .background(Theme.oceanSoft, in: Capsule())
+                              }
+
+                              Text(Fmt.shortK(shift.totalAmount))
+                                  .font(.caption2.bold())
+                                  .foregroundStyle(shift.attended ? Theme.ocean : .secondary)
+                                  .padding(.horizontal, 8)
+                                  .padding(.vertical, 3)
+                                  .background(
+                                      shift.attended ? Theme.oceanSoft : Color(.systemGray6),
+                                      in: Capsule()
+                                  )
+                          }
+
+                          if !shift.note.isEmpty {
+                              Text(shift.note)
+                                  .font(.caption)
+                                  .foregroundStyle(.secondary)
+                          }
+                      }
+                      .frame(maxWidth: .infinity, alignment: .leading)
+                      .contentShape(Rectangle())
+                      .onTapGesture(perform: onEdit)
+
+                      HStack(spacing: 12) {
+                          Button(action: onEdit) {
+                              Image(systemName: "square.and.pencil")
+                                  .font(.subheadline)
+                                  .foregroundStyle(Theme.ocean)
+                          }
+                          .buttonStyle(.plain)
+
+                          Button(action: onDelete) {
+                              Image(systemName: "trash")
+                                  .font(.subheadline)
+                                  .foregroundStyle(Color.secondary.opacity(0.75))
+                          }
+                          .buttonStyle(.plain)
+                      }
+                  }
+                  .padding(.horizontal, 14)
+                  .padding(.vertical, 11)
+                  .background(Fmt.cal.isDateInToday(shift.date) ? Theme.oceanSoft.opacity(0.45) : Color.clear)
+              }
+          }
+
+          // MARK: - Thêm / Sửa buổi dạy (hỗ trợ 1 ca, 2 ca, 3 ca, 4 ca)
+
+          struct ShiftEditor: View {
+              @EnvironmentObject var store: Store
+              @Environment(\.dismiss) private var dismiss
+              @State private var shift: Shift
+              @State private var rateText: String
+              let isNew: Bool
+
+              init(shift: Shift, isNew: Bool) {
+                  _shift = State(initialValue: shift)
+                  _rateText = State(initialValue: String(shift.rate))
+                  self.isNew = isNew
+              }
+
+              private var parsedRate: Int {
+                  Int(rateText.filter { $0.isNumber }) ?? shift.rate
+              }
+
+              var body: some View {
+                  NavigationStack {
+                      Form {
+                          Section("Môn học") {
+                              Picker("Môn học", selection: $shift.subject) {
+                                  ForEach(Subject.allCases) { sub in
+                                      Text(sub.rawValue).tag(sub)
+                                  }
+                              }
+                              .pickerStyle(.segmented)
+                              .onChange(of: shift.subject) { newSub in
+                                  if isNew {
+                                      let r = store.defaultRate(for: newSub)
+                                      shift.rate = r
+                                      rateText = String(r)
+                                  }
+                              }
+                          }
+
+                          Section("Ngày & số ca dạy") {
+                              HStack {
+                                  DatePicker("Ngày dạy", selection: $shift.date, displayedComponents: .date)
+                                  Text(Fmt.weekday(shift.date))
+                                      .font(.caption.bold())
+                                      .foregroundStyle(Theme.oceanDeep)
+                                      .padding(.horizontal, 10)
+                                      .padding(.vertical, 5)
+                                      .background(Theme.oceanSoft, in: Capsule())
+                              }
+
+                              VStack(alignment: .leading, spacing: 10) {
+                                  HStack {
+                                      Text("Số ca dạy")
+                                      Spacer()
+                                      Stepper("\(shift.effectiveSessions) ca", value: $shift.sessions, in: 1...10)
+                                          .labelsHidden()
+                                      Text("\(shift.effectiveSessions) ca")
+                                          .font(.headline)
+                                          .foregroundStyle(Theme.oceanDeep)
+                                          .frame(width: 48, alignment: .trailing)
+                                  }
+
+                                  HStack(spacing: 8) {
+                                      ForEach([1, 2, 3, 4], id: \.self) { n in
+                                          let active = shift.sessions == n
+                                          Button {
+                                              tap()
+                                              shift.sessions = n
+                                          } label: {
+                                              Text("\(n) ca")
+                                                  .font(.subheadline.bold())
+                                                  .frame(maxWidth: .infinity)
+                                                  .padding(.vertical, 8)
+                                                  .background(active ? Theme.ocean : Theme.oceanSoft, in: RoundedRectangle(cornerRadius: 10))
+                                                  .foregroundStyle(active ? .white : Theme.oceanDeep)
+                                          }
+                                          .buttonStyle(.plain)
+                                      }
+                                  }
+                              }
+                              .padding(.vertical, 4)
+
+                              HStack {
+                                  Text("Đơn giá / ca")
+                                  TextField("180000", text: $rateText)
+                                      .keyboardType(.numberPad)
+                                      .multilineTextAlignment(.trailing)
+                                  Text("đ")
+                              }
+
+                              HStack {
+                                  Text("Tiền tạm tính buổi này:")
+                                      .font(.subheadline)
+                                      .foregroundStyle(.secondary)
+                                  Spacer()
+                                  Text("\(shift.effectiveSessions) ca = \(Fmt.vnd(shift.effectiveSessions * parsedRate))")
+                                      .font(.subheadline.bold())
+                                      .foregroundStyle(Theme.ocean)
+                              }
+                          }
+
+                          Section {
+                              TextField("VD: 7h-9h hoặc 8-10h30 + 3-5", text: $shift.timeNote)
+                                  .onChange(of: shift.timeNote) { text in
+                                      autoSuggestSessions(from: text)
+                                  }
+                              TextField("Ghi chú (tên học sinh, bài dạy...)", text: $shift.note)
+                          } header: {
+                              Text("Khung giờ & ghi chú")
+                          } footer: {
+                              Text("Mẹo: Gõ dấu + hoặc chữ \"2 ca\" vào khung giờ để tự động cập nhật số ca.")
+                          }
+
+                          Section {
+                              Toggle("Trạng thái: Đã dạy", isOn: $shift.attended)
+                          }
+
+                          if !isNew {
+                              Section {
+                                  Button("Xoá buổi dạy này", role: .destructive) {
+                                      store.delete(shift.id)
+                                      dismiss()
+                                  }
+                              }
+                          }
+                      }
+                      .navigationTitle(isNew ? "Thêm ca dạy" : "Chỉnh sửa buổi dạy")
+                      .navigationBarTitleDisplayMode(.inline)
+                      .toolbar {
+                          ToolbarItem(placement: .cancellationAction) { Button("Huỷ") { dismiss() } }
+                          ToolbarItem(placement: .confirmationAction) {
+                              Button("Lưu") {
+                                  var s = shift
+                                  s.date = Fmt.cal.startOfDay(for: s.date)
+                                  s.sessions = max(s.sessions, 1)
+                                  if let n = Int(rateText.filter { $0.isNumber }) { s.rate = n }
+                                  if s.attended && s.checkedAt == nil { s.checkedAt = Date() }
+                                  if !s.attended { s.checkedAt = nil }
+                                  store.upsert(s)
+                                  dismiss()
+                              }
+                              .fontWeight(.bold)
+                          }
+                      }
+                  }
+              }
+
+              private func autoSuggestSessions(from text: String) {
+                  let lower = text.lowercased()
+                  if let range = lower.range(of: #"([1-9])\s*ca"#, options: .regularExpression) {
+                      let digits = lower[range].filter { $0.isNumber }
+                      if let n = Int(digits), n >= 1 && n <= 10 {
+                          shift.sessions = n
+                          return
+                      }
+                  }
+                  let plusCount = text.filter { $0 == "+" }.count
+                  if plusCount > 0 {
+                      shift.sessions = min(plusCount + 1, 10)
+                  }
+              }
+          }
+
+          // MARK: - Tạo lịch tự động
+
+          struct AutoSheet: View {
+              @EnvironmentObject var store: Store
+              @Environment(\.dismiss) private var dismiss
+              @State private var subject: Subject
+              @State private var days: Set<Int> = [5, 7]
+              @State private var from = Date()
+              @State private var to = Calendar.current.date(byAdding: .month, value: 1, to: Date()) ?? Date()
+              @State private var timeNote = ""
+              @State private var sessions = 1
+              @State private var rateText = ""
+
+              init(initialSubject: Subject) {
+                  _subject = State(initialValue: initialSubject)
+              }
+
+              var body: some View {
+                  NavigationStack {
+                      Form {
+                          Section("Môn học") {
+                              Picker("Môn học", selection: $subject) {
+                                  ForEach(Subject.allCases) { sub in
+                                      Text(sub.rawValue).tag(sub)
+                                  }
+                              }
+                              .pickerStyle(.segmented)
+                              .onChange(of: subject) { newSub in
+                                  rateText = String(store.defaultRate(for: newSub))
+                              }
+                          }
+
+                          Section("Các thứ trong tuần") {
+                              HStack(spacing: 6) {
+                                  ForEach([2, 3, 4, 5, 6, 7, 1], id: \.self) { d in
+                                      Button {
+                                          if days.contains(d) { days.remove(d) } else { days.insert(d) }
+                                      } label: {
+                                          Text(d == 1 ? "CN" : "T\(d)")
+                                              .font(.footnote.bold())
+                                              .frame(maxWidth: .infinity)
+                                              .padding(.vertical, 8)
+                                              .background(days.contains(d) ? Theme.ocean : Color(.systemGray5),
+                                                          in: RoundedRectangle(cornerRadius: 8))
+                                              .foregroundStyle(days.contains(d) ? Color.white : Color.primary)
+                                      }
+                                      .buttonStyle(.plain)
+                                  }
+                              }
+                          }
+
+                          Section("Khoảng ngày") {
+                              DatePicker("Từ ngày", selection: $from, displayedComponents: .date)
+                              DatePicker("Đến ngày", selection: $to, displayedComponents: .date)
+                          }
+
+                          Section("Thông tin mỗi buổi") {
+                              TextField("Giờ dạy (không bắt buộc)", text: $timeNote)
+                              Stepper("Số ca mỗi ngày: \(sessions) ca", value: $sessions, in: 1...6)
+                              HStack {
+                                  Text("Đơn giá / ca")
+                                  TextField("180000", text: $rateText)
+                                      .keyboardType(.numberPad)
+                                      .multilineTextAlignment(.trailing)
+                                  Text("đ")
+                              }
+                          }
+
+                          Text("Những ngày đã có lịch của môn \(subject.rawValue) sẽ được giữ nguyên không tạo trùng.")
+                              .font(.footnote).foregroundStyle(.secondary)
+                      }
+                      .navigationTitle("Tạo lịch tự động")
+                      .navigationBarTitleDisplayMode(.inline)
+                      .onAppear {
+                          if rateText.isEmpty { rateText = String(store.defaultRate(for: subject)) }
+                      }
+                      .toolbar {
+                          ToolbarItem(placement: .cancellationAction) { Button("Huỷ") { dismiss() } }
+                          ToolbarItem(placement: .confirmationAction) {
+                              Button("Tạo") {
+                                  let rate = Int(rateText.filter { $0.isNumber }) ?? store.defaultRate(for: subject)
+                                  _ = store.generate(
+                                      subject: subject,
+                                      weekdays: days,
+                                      from: from,
+                                      to: to,
+                                      timeNote: timeNote,
+                                      sessions: sessions,
+                                      rate: rate
+                                  )
+                                  dismiss()
+                              }
+                              .disabled(days.isEmpty)
+                          }
+                      }
+                  }
+              }
+          }
+
+          // MARK: - Tổng kết & Xuất ảnh lương cuối tháng
+
+          struct SummaryView: View {
+              @EnvironmentObject var store: Store
+              let onOpenDrawer: () -> Void
+              let onExportMonth: (Date, SubjectFilter) -> Void
+
+              @State private var rateTAText = ""
+              @State private var rateTGText = ""
+
+              private var currentFilter: SubjectFilter { store.selectedFilter }
+
+              var body: some View {
+                  NavigationStack {
+                      List {
+                          Section("Tổng quan (\(currentFilter.title))") {
+                              row("Số ca đã dạy", "\(store.doneSessions(for: currentFilter))/\(store.totalSessions(for: currentFilter)) ca")
+                              row("Số buổi đã đi", "\(store.doneShiftCount(for: currentFilter))/\(store.totalShiftCount(for: currentFilter)) buổi")
+                              row("Lương đã tích luỹ", Fmt.vnd(store.totalPay(for: currentFilter)), highlight: true)
+                              row("Dự kiến cả lịch", Fmt.vnd(store.expectedPay(for: currentFilter)))
+                          }
+
+                          Section("Tổng theo từng môn") {
+                              subjectSummaryRow(.tiengAnh)
+                              subjectSummaryRow(.troGiang)
+                          }
+
+                          Section("Theo tháng (bấm Xuất ảnh để lưu/gửi)") {
+                              ForEach(store.months(for: currentFilter)) { m in
+                                  HStack {
+                                      VStack(alignment: .leading, spacing: 3) {
+                                          Text(Fmt.monthTitle(m.id)).font(.headline)
+                                          Text("\(m.doneSessions) ca (\(m.doneShifts)/\(m.totalShifts) buổi)")
+                                              .font(.footnote).foregroundStyle(.secondary)
+                                          Text(Fmt.vnd(m.pay))
+                                              .font(.subheadline.bold())
+                                              .foregroundStyle(Theme.ocean)
+                                      }
+                                      Spacer()
+                                      Button {
+                                          tap()
+                                          onExportMonth(m.id, currentFilter)
+                                      } label: {
+                                          Label("Xuất ảnh", systemImage: "photo.fill")
+                                              .font(.caption.bold())
+                                              .foregroundStyle(.white)
+                                              .padding(.horizontal, 12)
+                                              .padding(.vertical, 8)
+                                              .background(Theme.ocean, in: Capsule())
+                                      }
+                                      .buttonStyle(.plain)
+                                  }
+                                  .padding(.vertical, 4)
+                              }
+                          }
+
+                          Section {
+                              HStack {
+                                  Text("Tiếng Anh")
+                                  Spacer()
+                                  TextField("180000", text: $rateTAText)
+                                      .keyboardType(.numberPad)
+                                      .multilineTextAlignment(.trailing)
+                                  Text("đ/ca").foregroundStyle(.secondary)
+                              }
+                              HStack {
+                                  Text("Trợ giảng")
+                                  Spacer()
+                                  TextField("100000", text: $rateTGText)
+                                      .keyboardType(.numberPad)
+                                      .multilineTextAlignment(.trailing)
+                                  Text("đ/ca").foregroundStyle(.secondary)
+                              }
+                          } header: {
+                              Text("Đơn giá mặc định theo môn")
+                          } footer: {
+                              Text("Đổi đơn giá tại đây chỉ áp dụng cho các ca dạy tạo mới, không làm thay đổi tiền của các buổi cũ.")
+                          }
+
+                          Section {
+                              Button {
+                                  let m = store.availableMonths(for: currentFilter).first ?? Date()
+                                  onExportMonth(m, currentFilter)
+                              } label: {
+                                  Label("Xuất bảng lương cuối tháng (Hình ảnh)", systemImage: "photo.badge.arrow.down.fill")
+                                      .foregroundStyle(Theme.ocean)
+                                      .fontWeight(.semibold)
+                              }
+
+                              ShareLink(
+                                  item: store.csvText(for: currentFilter),
+                                  preview: SharePreview("Bảng chấm công \(currentFilter.title)")
+                              ) {
+                                  Label("Xuất bảng chấm công (CSV)", systemImage: "square.and.arrow.up")
+                              }
+                          } footer: {
+                              if let t = store.lastSaved {
+                                  Text("Dữ liệu tự lưu sau mỗi thay đổi. Lần lưu gần nhất: \(Fmt.clockSec(t)).")
+                              }
+                          }
+                      }
+                      .navigationTitle("Tổng kết")
+                      .toolbar {
+                          ToolbarItem(placement: .navigationBarLeading) {
+                              Button {
+                                  tap()
+                                  onOpenDrawer()
+                              } label: {
+                                  Image(systemName: "line.3.horizontal")
+                                      .font(.title3.weight(.semibold))
+                                      .foregroundStyle(Theme.oceanDeep)
+                              }
+                          }
+                      }
+                      .onAppear {
+                          rateTAText = String(store.rateTiengAnh)
+                          rateTGText = String(store.rateTroGiang)
+                      }
+                      .onChange(of: rateTAText) { v in
+                          if let n = Int(v.filter { $0.isNumber }), n > 0 { store.rateTiengAnh = n }
+                      }
+                      .onChange(of: rateTGText) { v in
+                          if let n = Int(v.filter { $0.isNumber }), n > 0 { store.rateTroGiang = n }
+                      }
+                  }
+              }
+
+              private func subjectSummaryRow(_ sub: Subject) -> some View {
+                  HStack {
+                      Image(systemName: sub.icon)
+                          .foregroundStyle(sub.accentColor)
+                          .frame(width: 24)
+                      VStack(alignment: .leading, spacing: 2) {
+                          Text(sub.rawValue).font(.subheadline.bold())
+                          Text("\(store.doneSessions(for: .subject(sub))) ca đã dạy")
+                              .font(.caption).foregroundStyle(.secondary)
+                      }
+                      Spacer()
+                      Text(Fmt.vnd(store.totalPay(for: .subject(sub))))
+                          .bold()
+                          .foregroundStyle(sub.accentColor)
+                  }
+              }
+
+              private func row(_ title: String, _ value: String, highlight: Bool = false) -> some View {
+                  HStack {
+                      Text(title)
+                      Spacer()
+                      Text(value).bold().foregroundStyle(highlight ? Theme.ocean : Color.primary)
+                  }
+              }
+          }
+          CHECKDON_EOF
+
+      - name: Write embedded App Icon (1024x1024)
+        run: |
+          cat > /tmp/appicon.b64 <<'ICON_B64_EOF'
+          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
+          mKpBDJwmSVlEkkwTqMiP/9k=
+          ICON_B64_EOF
+          python3 -c 'import base64; open("/tmp/appicon.jpg", "wb").write(base64.b64decode(open("/tmp/appicon.b64").read()))'
+          sips -s format png -z 1024 1024 /tmp/appicon.jpg --out proj/ChamCong/Assets.xcassets/AppIcon.appiconset/AppIcon.png
+          rm -f /tmp/appicon.b64 /tmp/appicon.jpg
+          ls -lh proj/ChamCong/Assets.xcassets/AppIcon.appiconset/AppIcon.png
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: proj
+        run: xcodegen generate
+
+      - name: Build (unsigned)
+        working-directory: proj
+        run: |
+          xcodebuild -project ChamCong.xcodeproj -scheme ChamCong \
+            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGNING_IDENTITY="" build
+
+      - name: Package IPA
+        working-directory: proj
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/ChamCong.app Payload/
+          zip -qr ChamCong.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ChamCong-ipa
+          path: proj/ChamCong.ipa
